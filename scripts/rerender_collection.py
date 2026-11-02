@@ -3,16 +3,16 @@ from pathlib import Path
 from datetime import datetime
 import hashlib,json,shutil
 from PIL import Image
-from export_collection import find_cjk_font
+from render_previews import find_cjk_font
 from render_previews import render_previews
-from render_specs import add_parameter_details,TEMPLATE_VERSION
+from render_specs import TEMPLATE_VERSION
 
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def rerender(manifest_path):
     path=Path(manifest_path);m=json.loads(path.read_text());folder=Path(m['collection_folder']);font=find_cjk_font();stamp=datetime.fromisoformat(m['created_at'])
     wallpaper_paths={k:folder/r['file'] for k,r in m['wallpapers'].items()};before={k:digest(p) for k,p in wallpaper_paths.items()};info_before=digest(folder/'上传信息.txt')
     walls={k:Image.open(p).convert('RGB') for k,p in wallpaper_paths.items()}
-    first,second,third=render_previews(walls,font,stamp,m['collection_type']);first=add_parameter_details(first,m['title'],m['collection_id'],m['wallpapers'],font,stamp)
+    first,second,third=render_previews(walls,font,stamp,m['collection_type'])
     images={'04-phone-specs.png':first,'05-phone-preview.png' if m['collection_type']=='phone-only' else '05-all-devices.png':second}
     if third is not None:images['06-lock-home-comparison.png']=third
     backup=path.parent/'previous-posters'/m.get('template_version','previous')/datetime.now().strftime('%Y%m%d-%H%M%S-%f');backup.mkdir(parents=True,exist_ok=True);changes=[]

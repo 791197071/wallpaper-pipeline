@@ -3,8 +3,7 @@ import argparse
 from datetime import datetime
 from pathlib import Path
 from PIL import Image,ImageDraw,ImageFont
-from render_previews import render_previews
-from export_collection import find_cjk_font
+from render_previews import render_previews, find_cjk_font
 
 
 def render_review(phone, font, stamp, desktop=None, tablet=None, title=''):
@@ -27,7 +26,11 @@ def main():
     a.add_argument('--phone',required=True);a.add_argument('--desktop');a.add_argument('--tablet')
     a.add_argument('--title',default='');a.add_argument('--out',required=True);a.add_argument('--font')
     args=a.parse_args();font=find_cjk_font(args.font)
-    load=lambda p:Image.open(p).convert('RGB') if p else None
+    if not font:a.error('Chinese font missing: pass --font or set WALLPAPER_FONT')
+    if args.tablet and not args.desktop:a.error('--tablet requires --desktop')
+    def load(path):
+        if path:
+            with Image.open(path) as image:return image.convert('RGB')
     sheet,posters=render_review(load(args.phone),font,datetime.now(),load(args.desktop),load(args.tablet),args.title)
     out=Path(args.out);out.parent.mkdir(parents=True,exist_ok=True);sheet.save(out,quality=92)
 

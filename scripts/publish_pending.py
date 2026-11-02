@@ -12,20 +12,21 @@ def main():
     if not verification.get('local_complete'):
         raise RuntimeError('Complete local verification before publishing.')
     pp=batch.parent/'publication-record.json';pub=json.loads(pp.read_text())
+    completed=set()
     for j in state['jobs']:
         cid=j['collection_id']
-        if pub.get(cid,{}).get('published'):continue
-        lines=quark_upload.publish_into_upload_info(j['folder'],j['title'])
-        pub[cid].update(cloud_status=lines,published=lines[0]=='状态：上传成功')
+        lines=quark_upload.publish(j['folder'],j['title'])
+        pub.setdefault(cid,{}).update(cloud_status=lines,published=lines[0]==quark_upload.upload_info.CLOUD_SUCCESS)
         pp.write_text(json.dumps(pub,ensure_ascii=False,indent=2))
-        mpath=Path(__file__).resolve().parents[1]/'output/records'/cid/'manifest.json'
-        # Completed collections no longer retain a project manifest; the delivered upload info is authoritative.
+        if lines[0]==quark_upload.upload_info.CLOUD_SUCCESS:completed.add(cid)
         print(j['title']+' | '+' | '.join(lines),flush=True)
-        if pub[cid]['published']:
-            from cleanup_workfiles import finalize
-            if mpath.is_file():finalize(mpath)
         if '空间已达上限' in lines[0]:break
-    count=sum(j.get('published',False) for j in pub.values())
+    count=len(completed)
     print(f'Uploaded and verified: {count}/{len(state["jobs"])}',flush=True)
+    if state['jobs'] and all(j['collection_id'] in completed for j in state['jobs']):
+        from cleanup_workfiles import ROOT
+        if batch.parent != ROOT.resolve() and batch.parent.is_relative_to(ROOT.resolve()):
+            for path in [batch, batch.parent/'verification-record.json', pp]:path.unlink()
+            if not any(batch.parent.iterdir()):batch.parent.rmdir()
 
 if __name__=='__main__':main()

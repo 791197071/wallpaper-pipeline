@@ -2,6 +2,7 @@
 No network, image model, credentials or image-generation calls.
 """
 from pathlib import Path
+import os
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageStat
 
 ROOT=Path(__file__).resolve().parent.parent
@@ -9,6 +10,17 @@ LAYERS=ROOT/'assets/layers'
 SIZE=(1080,1440)
 DISPLAY_TIME='05:20'
 APPS=['facetime','calendar','photos','camera','mail','clock','maps','weather','notes','reminders','app-store','settings','files','books','health','wallet']
+
+
+def find_cjk_font(explicit=None):
+    candidates=[explicit,os.environ.get('WALLPAPER_FONT'),'/System/Library/Fonts/STHeiti Medium.ttc','/System/Library/Fonts/STHeiti Light.ttc','/System/Library/Fonts/PingFang.ttc','C:/Windows/Fonts/msyh.ttc','/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc','/usr/share/fonts/truetype/wqy/wqy-microhei.ttc']
+    return next((str(p) for p in candidates if p and Path(p).is_file()),None)
+
+
+def center_crop_box(src,size):
+    ratio=size[0]/size[1]
+    cw,ch=(src.height*ratio,src.height) if src.width/src.height>ratio else (src.width,src.width/ratio)
+    return (round((src.width-cw)/2),round((src.height-ch)/2),round((src.width+cw)/2),round((src.height+ch)/2))
 
 
 def font_path(fallback):
@@ -180,11 +192,8 @@ def frosted_grain():
 
 def lock_home_comparison(wallpaper,font,stamp,grain=None):
     """Lock Screen and Home Screen phones side by side on the frosted wallpaper (phone-only sets and Live Photos)."""
-    grain=grain or frosted_grain()
-    # Matching frosted background and black hardware for lock/home comparison.
-    third=ImageOps.fit(wallpaper.convert('RGBA'),SIZE,Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(23))
-    third=Image.alpha_composite(third,Image.new('RGBA',SIZE,(245,239,226,32)))
-    third=Image.alpha_composite(third,grain)
+    from render_specs import frosted_background
+    third=frosted_background(wallpaper,grain)
     place(third,specs_phone(wallpaper,font,stamp,'lock'),(75,245),440)
     place(third,specs_phone(wallpaper,font,stamp,'home'),(565,245),440)
     return third
@@ -192,24 +201,13 @@ def lock_home_comparison(wallpaper,font,stamp,grain=None):
 
 def render_previews(wallpapers,font,stamp,collection_type='all-devices'):
     """Return three full-size posters using exactly the exported wallpaper crops."""
-    bg=ImageOps.fit(wallpapers['phone'].convert('RGBA'),SIZE,Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(65))
-    lock=phone(wallpapers['phone'],'lock',font,stamp)
-    home=phone(wallpapers['phone'],'home',font,stamp)
-    first=ImageOps.fit(wallpapers['phone'].convert('RGBA'),SIZE,Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(23))
-    first=Image.alpha_composite(first,Image.new('RGBA',SIZE,(245,239,226,32)))
-    # Subtle deterministic frosted grain, retaining recognizable wallpaper shapes.
-    import random
-    rng=random.Random(42)
-    grain=Image.new('RGBA',SIZE)
-    grain.putdata([(255,255,255,rng.randrange(0,7)) for _ in range(SIZE[0]*SIZE[1])])
-    first=Image.alpha_composite(first,grain)
-    # Approved larger proportional floating phone; shared by every collection type.
     from render_specs import render_parameter_base
     first=render_parameter_base(wallpapers['phone'],font,stamp)
-    second=bg.copy()
-    third=lock_home_comparison(wallpapers['phone'],font,stamp,grain)
+    third=lock_home_comparison(wallpapers['phone'],font,stamp)
     if collection_type == 'phone-only':
         return first.convert('RGB'),third.convert('RGB'),None
+    second=ImageOps.fit(wallpapers['phone'].convert('RGBA'),SIZE,Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(65))
+    lock=phone(wallpapers['phone'],'lock',font,stamp)
     place(second,mac(wallpapers['desktop'],font,stamp),(72,113),936)
     place(second,tablet(wallpapers['tablet'],font,stamp),(58,855),654)
     place(second,lock,(786,843),236)

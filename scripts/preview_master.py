@@ -6,7 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
-from export_collection import center_crop_box, find_cjk_font
+from render_previews import center_crop_box, find_cjk_font
 from render_previews import mac, phone, place
 
 # Aspect ratios only; the preview never claims export resolution.

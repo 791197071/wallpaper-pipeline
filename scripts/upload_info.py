@@ -57,6 +57,7 @@ def build(title, intro, tags, records, ai_used, use_case=()):
 
 
 CLOUD_HEADER = '【网盘地址】'
+CLOUD_SUCCESS = '状态：上传成功'
 
 
 def set_cloud_address(path, lines):

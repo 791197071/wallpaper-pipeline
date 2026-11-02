@@ -1,19 +1,18 @@
-"""Export six-image wallpaper collection with source-resolution audit and QA. No network calls; optional local AI super-resolution."""
+"""Export six-image wallpaper collection with source-resolution audit and QA. Local rendering and optional super-resolution, followed by verified cloud delivery."""
 import argparse
 import json
 import math
 import re
 import shutil
 import sys
-import os
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+from PIL import Image, ImageOps
 
 sys.dont_write_bytecode = True
 
-from render_previews import render_previews
+from render_previews import render_previews, find_cjk_font, center_crop_box
 import ai_upscale
 import image_quality
 import upload_info
@@ -24,17 +23,6 @@ import cleanup_workfiles
 PREVIEW_SIZE = (1080, 1440)
 # Production records stay in the project so the delivered collection folder holds only deliverables.
 RECORDS_DIR = Path(__file__).resolve().parent.parent/'output'/'records'
-
-
-def find_cjk_font(explicit=None):
-    candidates=[explicit,os.environ.get('WALLPAPER_FONT'),'/System/Library/Fonts/STHeiti Medium.ttc','/System/Library/Fonts/STHeiti Light.ttc','/System/Library/Fonts/PingFang.ttc','C:/Windows/Fonts/msyh.ttc','/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc','/usr/share/fonts/truetype/wqy/wqy-microhei.ttc']
-    return next((str(p) for p in candidates if p and Path(p).is_file()),None)
-
-
-def center_crop_box(src,size):
-    ratio=size[0]/size[1]
-    cw,ch=(src.height*ratio,src.height) if src.width/src.height>ratio else (src.width,src.width/ratio)
-    return (round((src.width-cw)/2),round((src.height-ch)/2),round((src.width+cw)/2),round((src.height+ch)/2))
 
 
 def crop_fits(src,size):
@@ -60,8 +48,6 @@ def main():
     ap.add_argument('--tablet-master',help='Optional locked tablet crop; keeps desktop processing independent')
     ap.add_argument('--collection-type',choices=['phone-only','all-devices'],default='all-devices')
     ap.add_argument('--phone-size',type=int,nargs=2,default=[2160,3840],metavar=('WIDTH','HEIGHT'),help='Actual phone export dimensions; retain the approved screen aspect ratio')
-    ap.add_argument('--cover-headline',help='Two lines separated by a newline')
-    ap.add_argument('--cover-subtitle')
     ap.add_argument('--require-source-resolution',action='store_true',help='Compatibility flag: source-resolution checks are always required')
     ap.add_argument('--collection-id',help='Preserve an existing collection ID when re-rendering')
     ap.add_argument('--ai-upscale',action='store_true',help='Enlarge undersized masters with local AI super-resolution before strict export; disclosed in manifest')
@@ -69,7 +55,7 @@ def main():
     ap.add_argument('--no-deband',action='store_true',help='Skip flat-area debanding and dither; plain Lanczos resize')
     ap.add_argument('--post-intro',help='Theme intro lines for the post body, one per line')
     ap.add_argument('--post-use-case',help='Optional use-case line placed just above the closing line, e.g. a couple-wallpaper line')
-    ap.add_argument('--preview',action='append',default=[],help='Approval preview image tracked for cleanup after verified delivery (repeatable); same-title previews are tracked automatically')
+    ap.add_argument('--preview',action='append',default=[],help='Approval preview image tracked for cleanup after verified delivery (repeatable); specify every preview revision explicitly')
     ap.add_argument('--work-path',action='append',default=[],help='Exact per-collection work file/directory under output; repeat for all revisions and temporary documents')
     ap.add_argument('--verified',action='store_true',help='Compatibility flag; verified cloud delivery always cleans production data')
     ap.add_argument('--keep-previews',action='store_true',help=argparse.SUPPRESS)
@@ -77,7 +63,7 @@ def main():
     ap.add_argument('--post-tags',help='Theme hashtags, space or comma separated; base wallpaper tags are added')
     args = ap.parse_args()
     if args.keep_previews:
-        ap.error('--keep-previews is no longer supported: previews are removed after local export')
+        ap.error('--keep-previews is no longer supported: previews are removed after verified cloud delivery')
     destination=Path(args.destination).resolve()
     if destination == cleanup_workfiles.ROOT.resolve() or destination.is_relative_to(cleanup_workfiles.ROOT.resolve()):
         ap.error('Final destination must be outside project output')
@@ -166,8 +152,6 @@ def main():
         work_paths.update(str(p.resolve()) for p in paths.values() if p.resolve().is_relative_to(cleanup_workfiles.ROOT.resolve()))
         if not args.keep_previews:
             work_paths.update(args.preview)
-            pattern=re.compile(rf'\d{{4}}-\d{{2}}-\d{{2}}_{re.escape(safe)}_\d{{6}}\.jpg')
-            work_paths.update(str(p.resolve()) for p in preview_dir.glob('*.jpg') if pattern.fullmatch(p.name))
         manifest.update(collection_type=args.collection_type,publishing_images=preview_names,template_version=TEMPLATE_VERSION,
                         work_paths=sorted(work_paths),local_only=args.no_quark_upload)
         lines=['# 分辨率与画质检查','', '| 版本 | 原始母图像素 | AI 超分 | 裁切像素 | 导出像素 | 相对原图放大倍率 | 判定 |','|---|---|---|---|---|---|---|']
@@ -210,12 +194,9 @@ def main():
         cloud=['状态：未上传（导出时用了 --no-quark-upload）']
         upload_info.set_cloud_address(folder/upload_info.FILENAME,cloud)
     else:
-        cloud=quark_upload.publish_into_upload_info(folder,args.title)
+        cloud=quark_upload.publish(folder,args.title,records_root=args.records_dir)
     print('网盘: '+' | '.join(cloud),file=sys.stderr)
-    if cloud[0]=='状态：上传成功':
-        for p in cleanup_workfiles.finalize(records_dir/'manifest.json',records_root=args.records_dir):
-            print(f'Cleaned: {p}',file=sys.stderr)
-    else:
+    if cloud[0]!=upload_info.CLOUD_SUCCESS:
         print('流程未完成：保留本套临时数据，上传核验成功后自动清理。',file=sys.stderr)
     print(str(folder))
 

@@ -318,6 +318,24 @@ im=Image.open(i); s=r/min(im.size); im.resize((round(im.width*s),round(im.height
             self.assertEqual(self.run_export(src,out,'--no-quark-upload','--verified').returncode,0)
             self.assertTrue(pv.exists())
 
+    def test_export_upload_and_cleanup_preserve_another_same_title_preview(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base=Path(temp);work=base/'work';own=work/'set';own.mkdir(parents=True)
+            source=own/'source.png';Image.new('RGB',(1024,2048),'teal').save(source)
+            (own/'temporary.md').write_text('work')
+            pending=work/'pending.png';Image.new('RGB',(8,8)).save(pending)
+            out=base/'out';pv=out/'_预览';pv.mkdir(parents=True)
+            selected=pv/'2026-11-02_流程验证_120000.jpg';other=pv/'2026-11-02_流程验证_130000.jpg'
+            for p in [selected,other]:Image.new('RGB',(8,8)).save(p)
+            cli=base/'fake.cjs';cli.write_text(FAKE_QUARK)
+            env={**os.environ,'QUARK_DRIVE_CLI':str(cli),'WALLPAPER_WORK_ROOT':str(work),'PYTHONDONTWRITEBYTECODE':'1','FAKE_LOG':str(base/'calls'),'FAKE_STATE':str(base/'drive.json')}
+            result=subprocess.run([sys.executable,str(ROOT/'scripts/export_collection.py'),'--master',str(source),'--title','流程验证','--font',FONT,'--destination',str(out),'--records-dir',str(work/'records'),'--collection-type','phone-only','--phone-size','512','1024','--work-path',str(own),'--preview',str(selected)],capture_output=True,text=True,env=env)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertFalse(own.exists());self.assertFalse((work/'records').exists());self.assertFalse(selected.exists())
+            self.assertTrue(other.exists());self.assertTrue(pending.exists())
+            folder=Path(result.stdout.strip());self.assertIn('状态：上传成功',(folder/'上传信息.txt').read_text())
+            self.assertEqual(len(list(folder.iterdir())),4)
+
     def test_render_failure_cleans_partial_output(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp);src=base/'master.png';Image.new('RGB',(5120,5120),'teal').save(src)
@@ -396,7 +414,7 @@ class QuarkUploadTests(unittest.TestCase):
 
     def publish(self,base,folder,**env):
         cli=base/'fake.cjs';cli.write_text(FAKE_QUARK);(base/'calls').write_text('')
-        with patch.object(quark_upload,'CLI',cli),patch.object(quark_upload,'LOG',base/'log.tsv'),patch.object(quark_upload,'WORKDIR',base/'cli'),patch.dict(os.environ,FAKE_LOG=str(base/'calls'),FAKE_STATE=str(base/'drive.json'),**env),patch.dict(quark_upload.CLI_ENV,FAKE_LOG=str(base/'calls'),FAKE_STATE=str(base/'drive.json'),**env):
+        with patch.object(quark_upload,'CLI',cli),patch.dict(os.environ,FAKE_LOG=str(base/'calls'),FAKE_STATE=str(base/'drive.json'),**env),patch.dict(quark_upload.CLI_ENV,FAKE_LOG=str(base/'calls'),FAKE_STATE=str(base/'drive.json'),**env):
             lines=quark_upload.publish_into_upload_info(folder,'湖心教堂')
         return lines,(base/'calls').read_text().split('\n')[:-1]
 
@@ -421,7 +439,6 @@ class QuarkUploadTests(unittest.TestCase):
             self.assertEqual(self.drive(base)['text'][TOP+'/上传信息.txt'],info)
             self.assertEqual([p for p in (base/'cli').rglob('*') if p.is_file()],[])
             # A clean project has no share index; retry recovers the URL from delivered upload info.
-            (base/'log.tsv').unlink()
             _,calls=self.publish(base,folder)
             self.assertFalse([c for c in calls if c=='share' or c.startswith('upload')])
 
@@ -430,7 +447,7 @@ class QuarkUploadTests(unittest.TestCase):
             base=Path(temp);folder=self.collection(base)
             (base/'drive.json').write_text(json.dumps({'0':['高清壁纸'],'0/高清壁纸':[f'其他_{i}' for i in range(8)]+['湖心教堂_20261015'],
                 **{f'0/高清壁纸/其他_{i}':[] for i in range(8)},TOP:['20261015-161250-708'],TOP+'/20261015-161250-708':['20261015-161250-708_phone.jpg']}))
-            (base/'log.tsv').write_text('20261015-161250-708\thttps://pan.quark.cn/s/old\n')
+            upload_info.set_cloud_address(folder/upload_info.FILENAME,['状态：待核验','https://pan.quark.cn/s/old'])
             lines,calls=self.publish(base,folder)
             self.assertNotIn('share',calls)
             self.assertIn('https://pan.quark.cn/s/old',lines[2])
@@ -452,6 +469,15 @@ class QuarkUploadTests(unittest.TestCase):
             self.assertIn('https://pan.quark.cn/s/link2',lines[2])
             self.assertIn('link2',(folder/upload_info.FILENAME).read_text(encoding='utf-8'))
             self.assertEqual(len(self.drive(base)[TOP]),4)
+
+    def test_extra_wallpaper_on_drive_fails_verification(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base=Path(temp);folder=self.collection(base)
+            self.publish(base,folder)
+            drive=self.drive(base);drive[TOP+'/20261015-161250-708'].append('unexpected.jpg')
+            (base/'drive.json').write_text(json.dumps(drive))
+            lines,_=self.publish(base,folder)
+            self.assertIn('核对未通过',lines[0]);self.assertIn('多余文件',lines[0])
 
     def test_outdated_cloud_upload_info_fails_the_check(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -478,7 +504,7 @@ class QuarkUploadTests(unittest.TestCase):
     def test_failure_is_written_without_raising(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp);folder=self.collection(base);(folder/upload_info.FILENAME).unlink()
-            with patch.object(quark_upload,'CLI',base/'missing.cjs'),patch.object(quark_upload,'LOG',base/'log.tsv'):
+            with patch.object(quark_upload,'CLI',base/'missing.cjs'):
                 lines=quark_upload.publish_into_upload_info(folder,'湖心教堂')
             self.assertEqual(lines[0],'状态：上传失败（没有安装夸克网盘技能）')
             # A set without 上传信息.txt gets one holding just the status.

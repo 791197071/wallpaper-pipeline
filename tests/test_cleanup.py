@@ -25,12 +25,12 @@ class CleanupTests(unittest.TestCase):
         manifest.write_text(json.dumps({'collection_folder':str(folder),'wallpapers':{'phone':{'file':'set_phone.jpg','output_pixels':[8,16]}},'publishing_images':['poster.png'],'preview_pixels':[4,6],'work_paths':[str(work)]}))
         return root,work,other,manifest,folder
 
-    def test_local_export_removes_all_production_data_and_preserves_final(self):
+    def test_success_removes_own_work_but_preserves_unregistered_preview(self):
         with tempfile.TemporaryDirectory() as temp:
             root,work,other,record,folder=self.fixture(Path(temp))
             with patch.object(cw,'ROOT',root):cw.finalize(record,verified=True)
             self.assertFalse(work.exists());self.assertFalse(record.parent.exists())
-            self.assertFalse(root.exists());self.assertEqual(len(list(folder.iterdir())),3)
+            self.assertTrue((other/'draft.png').exists());self.assertEqual(len(list(folder.iterdir())),3)
 
     def test_cloud_failure_keeps_recovery_data(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -48,6 +48,49 @@ class CleanupTests(unittest.TestCase):
             with patch.object(cw,'ROOT',root):cw.finalize(record)
             self.assertFalse(work.exists());self.assertFalse(record.exists())
             self.assertTrue((other/'draft.png').exists());self.assertTrue((pending/'manifest.json').exists())
+
+    def test_empty_work_containers_are_removed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root,work,other,record,folder=self.fixture(Path(temp))
+            import shutil
+            shutil.rmtree(other)
+            with patch.object(cw,'ROOT',root):cw.finish_collection(folder)
+            self.assertFalse(root.exists())
+            with patch.object(cw,'ROOT',root):self.assertEqual(cw.finish_collection(folder),[])
+
+    def test_shared_input_and_corrupt_pending_record_stop_cleanup_before_deletion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root,work,other,record,folder=self.fixture(Path(temp))
+            pending=root/'records'/'unfinished';pending.mkdir()
+            peer=pending/'manifest.json'
+            for content in [json.dumps({'collection_folder':str(Path(temp)/'pending-final'),'work_paths':[str(work/'draft.png')]}),'broken json']:
+                peer.write_text(content)
+                with patch.object(cw,'ROOT',root):
+                    with self.assertRaises(ValueError):cw.finalize(record)
+                self.assertTrue(record.exists());self.assertTrue((work/'draft.png').exists())
+
+    def test_custom_record_directory_still_protects_default_pending_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base=Path(temp);root,work,other,record,folder=self.fixture(base)
+            custom=base/'custom-records';custom.mkdir()
+            record.parent.rename(custom/'set');record=custom/'set'/'manifest.json'
+            pending=root/'records'/'unfinished';pending.mkdir()
+            (pending/'manifest.json').write_text(json.dumps({'collection_folder':str(base/'pending-final'),'work_paths':[str(work/'draft.png')]}))
+            with patch.object(cw,'ROOT',root):
+                with self.assertRaises(ValueError):cw.finalize(record,records_root=custom)
+            self.assertTrue(record.exists());self.assertTrue(work.exists())
+
+    def test_upload_entry_point_cleans_only_after_successful_verification(self):
+        import quark_upload
+        with tempfile.TemporaryDirectory() as temp:
+            root,work,other,record,folder=self.fixture(Path(temp))
+            with patch.object(cw,'ROOT',root):
+                with patch.object(quark_upload,'publish_into_upload_info',return_value=['状态：核验失败']):
+                    quark_upload.publish(folder,'set')
+                self.assertTrue(record.exists())
+                with patch.object(quark_upload,'publish_into_upload_info',return_value=['状态：上传成功']):
+                    quark_upload.publish(folder,'set')
+                self.assertFalse(record.exists());self.assertTrue((other/'draft.png').exists())
 
     def test_incomplete_local_export_keeps_work(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -67,5 +110,33 @@ class CleanupTests(unittest.TestCase):
                 (work/'link').symlink_to(folder,target_is_directory=True)
                 with self.assertRaises(ValueError):cw.finalize(record,True)
                 self.assertTrue(record.exists())
+
+class BatchPublishTests(unittest.TestCase):
+    def run_batch(self, base, results, previous=None):
+        import publish_pending
+        import io
+        from contextlib import redirect_stdout
+        batch=base/'batch';batch.mkdir()
+        record=batch/'production-record.json'
+        record.write_text(json.dumps({'jobs':[{'collection_id':cid,'folder':str(base/cid),'title':cid} for cid in ['one','two']]}))
+        (batch/'verification-record.json').write_text(json.dumps({'local_complete':True}))
+        (batch/'publication-record.json').write_text(json.dumps(previous or {}))
+        # An unrelated file must never be swept up by batch bookkeeping cleanup.
+        (batch/'other-preview.jpg').write_bytes(b'pending')
+        with patch.object(cw,'ROOT',base), patch.object(publish_pending.quark_upload,'publish',side_effect=results) as upload, patch.object(sys,'argv',['publish_pending.py',str(record)]), redirect_stdout(io.StringIO()):
+            publish_pending.main()
+        return record,upload.call_count
+
+    def test_success_removes_only_batch_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            record,calls=self.run_batch(Path(temp),[['状态：上传成功'],['状态：上传成功']])
+            self.assertEqual(calls,2);self.assertFalse(record.exists())
+            self.assertEqual([p.name for p in record.parent.iterdir()],['other-preview.jpg'])
+
+    def test_interruption_preserves_batch_even_with_old_success_flags(self):
+        with tempfile.TemporaryDirectory() as temp:
+            record,calls=self.run_batch(Path(temp),[['状态：上传失败（空间已达上限）']],{'one':{'published':True},'two':{'published':True}})
+            self.assertEqual(calls,1);self.assertTrue(record.exists())
+            self.assertTrue((record.parent/'publication-record.json').exists())
 
 if __name__=='__main__':unittest.main()

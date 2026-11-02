@@ -14,22 +14,18 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import upload_info
 
 CLI = Path(os.environ.get('QUARK_DRIVE_CLI', Path.home()/'.claude'/'skills'/'quarkclouddrive'/'scripts'/'quark-drive.cjs'))
 TARGET = '高清壁纸'
-# <collection_id>\t<share url> per shared set; Quark Drive itself is checked for what still needs uploading.
-LOG = Path(__file__).resolve().parent.parent/'output'/'records'/'quark-uploaded.tsv'
 WALLPAPER = re.compile(r'(\d{8}-\d{6}-\d{3})_(pc|phone|ipad)\.jpg')
 # 1 = public link, 2 = private link with an extraction code; --expired-type 1 = never expires.
 URL_TYPE = '1'
 DEVICES = [('pc', '电脑'), ('ipad', '平板'), ('phone', '手机')]
 
-
-# The CLI writes full listings into its working directory; keep them out of the collection folders.
-WORKDIR = LOG.parent/'quark-cli'
 
 # The CLI keeps a separate login per agent it detects from the environment; always present as Claude Code
 # so runs from Codex reuse the one authorization in claudecode/config.json.
@@ -37,11 +33,16 @@ CLI_ENV = {k: v for k, v in os.environ.items() if not k.startswith('CODEX_') and
 CLI_ENV['CLAUDECODE'] = '1'
 
 
-def run(*args, listing=False):
+def run(*args, listing=False, download=False):
+    # Listings and downloaded verification copies never survive a CLI invocation.
+    with tempfile.TemporaryDirectory(prefix='wallpaper-quark-') as workdir:
+        return _run(args, listing, download, workdir)
+
+
+def _run(args, listing, download, workdir):
     if not CLI.is_file():
         raise RuntimeError('没有安装夸克网盘技能')
-    WORKDIR.mkdir(parents=True, exist_ok=True)
-    out = subprocess.run(['node', str(CLI), *args], capture_output=True, text=True, timeout=1800, cwd=WORKDIR, env=CLI_ENV)
+    out = subprocess.run(['node', str(CLI), *args], capture_output=True, text=True, timeout=1800, cwd=workdir, env=CLI_ENV)
     lines = [json.loads(l) for l in out.stdout.splitlines() if l.startswith('{')]
     if listing:
         # The result line previews only 5 entries; the complete list is the artifact file.
@@ -62,7 +63,7 @@ def run(*args, listing=False):
         raise RuntimeError(f'夸克网盘工具没有返回结果：{last[:120]}')
     if result.get('code') != 0:
         raise RuntimeError(result.get('msg') or f"错误码 {result.get('code')}")
-    return result['data']
+    return Path(result['data']['filePath']).read_bytes() if download else result['data']
 
 
 def child_dir(parent_fid, name):
@@ -98,20 +99,6 @@ def intro(title, files):
     return f"{title}｜4K高清壁纸（{'+'.join(name for key, name in DEVICES if key in devices)}）"
 
 
-def records():
-    """<collection_id> -> share URL from earlier runs."""
-    if not LOG.is_file():
-        return {}
-    rows = [line.split('\t') for line in LOG.read_text(encoding='utf-8').splitlines() if '\t' in line]
-    return {row[0]: row[1] for row in rows}
-
-
-def save(cid, url):
-    rows = {**records(), cid: url}
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    LOG.write_text(''.join(f'{k}\t{v}\n' for k, v in rows.items()), encoding='utf-8')
-
-
 def browse(fid):
     try:
         return run('browse', '--parent-fid', fid, '--all', listing=True)
@@ -134,6 +121,9 @@ def verify(collection, top, cid, url):
     else:
         have = names(cloud[cid]['fid'])
         missing += [p.name for p in files if p.name not in have]
+        unexpected = have - {p.name for p in files}
+        if unexpected:
+            raise RuntimeError(f'网盘壁纸文件夹里有多余文件：{"、".join(sorted(unexpected))}')
     if missing:
         raise RuntimeError(f"网盘缺少 {'、'.join(missing)}")
     if len(cloud) != len(extras(collection)) + 1:
@@ -144,9 +134,8 @@ def verify(collection, top, cid, url):
         raise RuntimeError('分享链接不是公开永久链接')
     if [f.get('filename') for f in detail['files']] != [cid]:
         raise RuntimeError('分享链接没有只指向编号文件夹')
-    got = Path(run('download', '--fid', cloud[upload_info.FILENAME]['fid'], '--overwrite')['filePath'])
-    same = got.read_bytes() == (Path(collection)/upload_info.FILENAME).read_bytes()
-    got.unlink()
+    got = run('download', '--fid', cloud[upload_info.FILENAME]['fid'], '--overwrite', download=True)
+    same = got == (Path(collection)/upload_info.FILENAME).read_bytes()
     if not same:
         # Quark cannot overwrite a file, so an outdated copy has to be deleted by hand first.
         raise RuntimeError('网盘里的上传信息和本地不一致，请在网盘里删除它后运行补传')
@@ -171,7 +160,7 @@ def publish_into_upload_info(collection, title):
         missing = [p for p in files if p.name not in have]
         if missing:
             run('upload', *map(str, missing), '--parent-fid', fid)
-        url = None if fresh else records().get(cid)
+        url = None
         if not fresh and not url and info.is_file():
             urls = re.findall(r'https://pan\.quark\.cn/s/[A-Za-z0-9]+', info.read_text(encoding='utf-8'))
             url = urls[-1] if urls else None
@@ -179,12 +168,11 @@ def publish_into_upload_info(collection, title):
             # Pass both explicitly: the service's own default was a private link expiring in 7 days.
             share = run('share', fid, '--title', cid, '--url-type', URL_TYPE, '--expired-type', '1')
             url = share['share_url'] + (f"  提取码：{share['passcode']}" if share.get('passcode') else '')
-            save(cid, url)
     except Exception as error:
         lines = [f"状态：上传失败（{' '.join(str(error).split())}）", retry]
         upload_info.set_cloud_address(info, lines)
         return lines
-    lines = ['状态：上传成功', f'文件夹：{TARGET}/{collection.name}/{cid}', f'{intro(title, files)}：{url}']
+    lines = [upload_info.CLOUD_SUCCESS, f'文件夹：{TARGET}/{collection.name}/{cid}', f'{intro(title, files)}：{url}']
     # Written before uploading so the copy on Quark Drive carries the link too.
     upload_info.set_cloud_address(info, lines)
     try:
@@ -204,20 +192,19 @@ def publish_into_upload_info(collection, title):
     return lines
 
 
+def publish(collection, title, records_root=None):
+    """The shared export/retry/batch entry point: verify upload, then finish this set."""
+    lines = publish_into_upload_info(collection, title)
+    if lines[0] == upload_info.CLOUD_SUCCESS:
+        from cleanup_workfiles import finish_collection
+        finish_collection(collection, records_root)
+    return lines
+
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('collections', nargs='+', help='Collection folders <date>/<title>_<date>/')
     args = ap.parse_args()
     for c in args.collections:
-        # Folder names are <title>_<date> or <title>-2_<date>.
         title = re.sub(r'(-\d+)?_\d{8}$', '', Path(c).resolve().name)
-        lines=publish_into_upload_info(c, title)
-        print(f'{Path(c).name}: ' + ' | '.join(lines))
-        if lines[0]=='状态：上传成功':
-            from cleanup_workfiles import ROOT, finalize, clean_project_output
-            cid,_=wallpapers(c)
-            manifest=ROOT/'records'/cid/'manifest.json'
-            if manifest.is_file():
-                finalize(manifest)
-            else:
-                clean_project_output(c)
+        print(f'{Path(c).name}: ' + ' | '.join(publish(c, title)))
