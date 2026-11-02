@@ -1,0 +1,19 @@
+# Local environments and generated production data
+.venv/
+.venv-video/
+output/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Local credentials and machine configuration
+.env
+.env.*
+!.env.example
+.aws/
+
+# Downloaded model weights and local runtime binaries
+.cache/
+tools/realesrgan/models/
+tools/realesrgan/realesrgan-ncnn-vulkan

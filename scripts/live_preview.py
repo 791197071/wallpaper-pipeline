@@ -1,0 +1,167 @@
+"""Preview posters for a Live Photo wallpaper (the static set's posters, adapted):
+
+  01-实况预览.pvt / .mov   a Live Photo: a phone lying on an office desk, seen from above, playing the real wallpaper
+  02-锁屏主屏对比.png       the static set's Lock Screen / Home Screen comparison poster, with the wallpaper's cover
+
+Both are 1080x1440 like the static posters. The desk poster is a fixed template (assets/live-preview/: desk with the
+phone's shadow, the phone body with a transparent screen, template.json with the screen geometry); only the screen
+content changes per wallpaper. The phone is drawn in code at full resolution (the static 368-px frame asset is too
+small); the Lock Screen clock, date and buttons come from render_previews.phone.
+
+The motion is the whole clip at real speed, played once and ending on the cover (user, 2026-10-28: "只播放一遍",
+"真实一点，有点快了", "有点短"), read from the approach.mkv that live_photo.py keeps in the records folder - not the
+Lock Screen burst. Photos plays the full clip, so this preview's cover is its last frame; it is for viewing, not for
+use as a Lock Screen wallpaper. Cover and video share one colour treatment and are checked like the wallpaper.
+
+    .venv-video/bin/python scripts/live_preview.py <壁纸作品/日期/主题实况_日期>      (live_photo.py runs this itself)
+    .venv-video/bin/python scripts/live_preview.py --build-template               (only when the template changes)
+"""
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+import live_photo as lp
+import render_previews as rp
+
+TEMPLATE = lp.ROOT/'assets'/'live-preview'
+DESK = TEMPLATE/'desk_topdown_oak.png'   # local Z-Image desk, the stray phone the model drew painted out
+SIZE = rp.SIZE                           # 1080x1440, the static posters' size
+SCREEN_W = 480                           # phone screen width on the poster
+SCREEN_RATIO = 1474/666                  # the Lock Screen template's aspect (iPhone)
+BEZEL, RIM, R_OUT = 13, 6, 78            # black glass border, metal rim, outer corner radius (px)
+TILT = -7                                # degrees, so the phone looks put down on the desk
+CENTER = (SIZE[0]//2, SIZE[1]//2+10)
+FONT = '/System/Library/Fonts/Supplemental/Arial.ttf'
+LIVE_NAME, COMPARE_NAME = '01-实况预览', '02-锁屏主屏对比.png'
+
+
+def build_template():
+    """Draw the desk + shadow background and the phone body once; record where the screen goes."""
+    sw, sh = SCREEN_W, round(SCREEN_W*SCREEN_RATIO)
+    w, h = sw+2*(BEZEL+RIM), sh+2*(BEZEL+RIM)
+    metal = Image.composite(Image.new('RGBA', (w, h), '#d0d3d9'), Image.new('RGBA', (w, h), '#83878f'),
+                            Image.linear_gradient('L').resize((w, h)).point(lambda v: v//2))
+    body = Image.new('RGBA', (w+14, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(body)
+    d.rounded_rectangle((w+4, 270, w+13, 350), radius=4, fill='#7d8087')                  # side button
+    for y0, y1 in [(200, 250), (290, 380), (405, 495)]:                                   # action, volume
+        d.rounded_rectangle((0, y0, 9, y1), radius=4, fill='#7d8087')
+    body.paste(metal, (7, 0), rp.rounded_mask((w, h), R_OUT))
+    glass = Image.new('RGBA', (w-2*RIM, h-2*RIM), '#050608')
+    body.paste(glass, (7+RIM, RIM), rp.rounded_mask(glass.size, R_OUT-RIM))
+    ox, oy, r_scr = 7+RIM+BEZEL, RIM+BEZEL, R_OUT-RIM-BEZEL
+    hole = Image.new('L', body.size, 255)
+    hole.paste(0, (ox, oy), rp.rounded_mask((sw, sh), r_scr))
+    body.putalpha(Image.composite(body.getchannel('A'), hole, hole))
+    phone = body.rotate(TILT, expand=True, resample=Image.BICUBIC)
+    at = (CENTER[0]-phone.width//2, CENTER[1]-phone.height//2)
+
+    desk = ImageOps.fit(Image.open(DESK).convert('RGB'), SIZE, Image.Resampling.LANCZOS).convert('RGBA')
+    pad = 80
+    alpha = Image.new('L', (body.width+2*pad, body.height+2*pad), 0)
+    ImageDraw.Draw(alpha).rounded_rectangle((pad+7, pad, pad+body.width-8, pad+body.height-1), radius=R_OUT, fill=140)
+    alpha = alpha.filter(ImageFilter.GaussianBlur(22)).rotate(TILT, expand=True, resample=Image.BICUBIC)
+    shadow = Image.new('RGBA', alpha.size, (48, 34, 22, 0)); shadow.putalpha(alpha)
+    desk.alpha_composite(shadow, (CENTER[0]-shadow.width//2+14, CENTER[1]-shadow.height//2+24))  # light from top left
+    desk.convert('RGB').save(TEMPLATE/'background.png')
+    phone.save(TEMPLATE/'phone.png')
+    (TEMPLATE/'template.json').write_text(json.dumps(
+        {'size': SIZE, 'screen': [sw, sh], 'screen_radius': r_scr, 'screen_offset_in_body': [ox, oy],
+         'body': [body.width, body.height], 'tilt': TILT, 'phone_at': at}, indent=2))
+
+
+def load_template():
+    t = json.loads((TEMPLATE/'template.json').read_text())
+    return t, Image.open(TEMPLATE/'background.png').convert('RGBA'), Image.open(TEMPLATE/'phone.png').convert('RGBA')
+
+
+def decode(video, size):
+    raw = lp.run(['ffmpeg', '-v', 'error', '-i', str(video), '-vf',
+                  'scale=in_color_matrix=bt709:in_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24',
+                  '-f', 'rawvideo', '-']).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, size[1], size[0], 3)
+
+
+def preview_frames(folder):
+    """90 frames at 30 fps: the whole motion at real speed, once, ending on the cover pose."""
+    approach = lp.RECORDS/folder.name/lp.APPROACH
+    if approach.is_file():
+        w, h, fps = lp.probe(str(approach))
+        src = np.frombuffer(lp.run(['ffmpeg', '-v', 'error', '-i', str(approach), '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+                                    '-']).stdout, np.uint8).reshape(-1, h, w, 3)  # lossless RGB, no matrix involved
+        idx = (len(src)-1) - np.round(np.arange(lp.FRAMES)[::-1]*fps/lp.FPS).astype(int)
+        return src[idx.clip(min=0)]  # a clip shorter than 3 s holds its first frame at the start
+    print(f'no {approach}; using the wallpaper timeline (Lock Screen burst)', file=sys.stderr)
+    f = decode(folder/'实况壁纸.pvt'/'live.mov', (lp.OUT_W, lp.OUT_H))
+    return np.concatenate([f[:lp.STILL+1], np.repeat(f[lp.STILL:lp.STILL+1], lp.FRAMES-lp.STILL-1, 0)])
+
+
+def desk_frames(frames, stamp):
+    t, background, phone = load_template()
+    (sw, sh), (ox, oy) = t['screen'], t['screen_offset_in_body']
+    smask = rp.rounded_mask((sw, sh), t['screen_radius'])
+    out = []
+    for f in frames:
+        screen = rp.phone(Image.fromarray(f), 'lock', FONT, stamp, screen_only=True)   # Lock Screen UI, 666x1474
+        layer = Image.new('RGBA', tuple(t['body']), (0, 0, 0, 0))
+        layer.paste(screen.resize((sw, sh), Image.Resampling.LANCZOS), (ox, oy), smask)
+        layer = layer.rotate(t['tilt'], expand=True, resample=Image.BICUBIC)
+        poster = background.copy()
+        poster.alpha_composite(layer, tuple(t['phone_at']))
+        poster.alpha_composite(phone, tuple(t['phone_at']))
+        out.append(np.asarray(poster.convert('RGB')))
+    return np.stack(out)
+
+
+def make_previews(folder, timezone='Asia/Shanghai'):
+    folder = Path(folder)
+    stamp = datetime.now(ZoneInfo(timezone))
+    frames = preview_frames(folder)
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        lp.encode(desk_frames(frames, stamp), temp/'live.mov', size=SIZE)
+        last = lp.FRAMES-1
+        lp.write_cover(temp/'live.mov', temp/'live.jpg', last)
+        diff = lp.cover_vs_video(temp/'live.mov', temp/'live.jpg', last)
+        if max(map(abs, diff)) > lp.COVER_MATCH_LIMIT:
+            raise RuntimeError(f'preview cover and video differ by {diff} levels; not delivered')
+        lp.run(['exiftool', '-q', '-overwrite_original', f'-ImageDescription={lp.AI_NOTE}',
+                f'-XMP-dc:Description={lp.AI_NOTE}', str(temp/'live.jpg')])
+        lp.run([str(lp.MAKELIVE), '-p', '--manual', str(temp/'live.jpg'), str(temp/'live.mov')])
+        check = lp.run([str(lp.MAKELIVE), '-c', '--manual', str(temp/'live.pvt'/'live.jpg'),
+                        str(temp/'live.pvt'/'live.mov')], text=True).stdout
+        if 'are Live Photos' not in check:
+            raise RuntimeError(f'preview pairing check failed: {check.strip()}')
+        shutil.rmtree(folder/f'{LIVE_NAME}.pvt', ignore_errors=True)
+        shutil.copytree(temp/'live.pvt', folder/f'{LIVE_NAME}.pvt')
+        shutil.copy2(temp/'live.mov', folder/f'{LIVE_NAME}.mov')
+    cover = Image.open(folder/'实况壁纸.pvt'/'live.jpg')
+    rp.lock_home_comparison(cover.convert('RGB'), FONT, stamp).convert('RGB').save(folder/COMPARE_NAME)
+    return {'live_preview': f'{LIVE_NAME}.pvt', 'comparison': COMPARE_NAME, 'preview_cover_vs_video': diff}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('folder', nargs='?', help='A live_photo.py output folder (holds 实况壁纸.pvt)')
+    ap.add_argument('--build-template', action='store_true', help='Redraw assets/live-preview/ from the desk photo')
+    ap.add_argument('--timezone', default='Asia/Shanghai')
+    a = ap.parse_args()
+    if a.build_template:
+        build_template()
+        print(TEMPLATE)
+    if a.folder:
+        print(make_previews(a.folder, a.timezone))
+    elif not a.build_template:
+        ap.error('give an output folder or --build-template')
+
+
+if __name__ == '__main__':
+    main()

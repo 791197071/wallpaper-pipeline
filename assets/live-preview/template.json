@@ -1,0 +1,24 @@
+{
+  "size": [
+    1080,
+    1440
+  ],
+  "screen": [
+    480,
+    1062
+  ],
+  "screen_radius": 59,
+  "screen_offset_in_body": [
+    26,
+    19
+  ],
+  "body": [
+    532,
+    1100
+  ],
+  "tilt": -7,
+  "phone_at": [
+    208,
+    151
+  ]
+}
