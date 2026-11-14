@@ -1,0 +1,59 @@
+{
+  "status": "passed",
+  "encoding": "sRGB",
+  "videos": {
+    "原视频.mp4": "primaries=1, transfer=13, matrix=1",
+    "01-实况预览.pvt/live.mov": "primaries=1, transfer=13, matrix=1",
+    "02-锁屏预览.pvt/live.mov": "primaries=1, transfer=13, matrix=1",
+    "20261114-154803-573_live.pvt/live.mov": "primaries=1, transfer=13, matrix=1"
+  },
+  "images": {
+    "静态壁纸_2160x4784.jpg": {
+      "icc_srgb_max_error": 0
+    },
+    "01-实况预览.pvt/live.jpg": {
+      "icc_srgb_max_error": 0
+    },
+    "02-锁屏预览.pvt/live.jpg": {
+      "icc_srgb_max_error": 0
+    },
+    "20261114-154803-573_live.pvt/live.jpg": {
+      "icc_srgb_max_error": 0
+    }
+  },
+  "cover_matches": {
+    "01-实况预览.pvt": {
+      "mean_rgb": [
+        -0.2280000001192093,
+        -0.010999999940395355,
+        -0.30399999022483826
+      ],
+      "absolute_mean": 0.973,
+      "midtones_mae": 1.246,
+      "tile_mean_max": 0.901,
+      "pixel_error_p95": 3.0
+    },
+    "02-锁屏预览.pvt": {
+      "mean_rgb": [
+        -0.06800000369548798,
+        0.0010000000474974513,
+        -0.06800000369548798
+      ],
+      "absolute_mean": 0.296,
+      "midtones_mae": 1.301,
+      "tile_mean_max": 0.986,
+      "pixel_error_p95": 1.667
+    },
+    "20261114-154803-573_live.pvt": {
+      "mean_rgb": [
+        -0.06700000166893005,
+        0.013000000268220901,
+        -0.07400000095367432
+      ],
+      "absolute_mean": 0.238,
+      "midtones_mae": 1.562,
+      "tile_mean_max": 0.921,
+      "pixel_error_p95": 1.667
+    }
+  }
+}

@@ -1,38 +1,19 @@
-"""Turn a downloaded image-to-video clip into an iPhone Live Photo Lock Screen wallpaper (experimental: no upload, no full set).
+"""将一段连续动作制作成个人自用的 iPhone 实况壁纸。
 
-The motion comes from an online image-to-video tool; this script only edits, checks and repairs it. Tested on the user's
-iPhone 2026-10-28: the Lock Screen plays only the ~8 frames (0.27 s) right before the photo's still-image time, then rests
-on the photo, whatever the clip contains. So the clip is built around that window:
-  1. cut a segment and arrange it so its LAST frame is the pose to rest on (the cover):
-       pingpong  forward then back, ends on the segment start (default)
-       once      forward only, for clips that end on the pose to keep (e.g. rub eyes -> eyes open)
-       reverse   backward only, for motions generated in reverse (e.g. putting a sleep mask on -> taking it off)
-  2. repair brightness/colour drift and flicker: every frame is matched to the cover frame with a per-channel gain and
-     offset fitted on pixels that do not move. This is the only colour step, and it runs before the cover exists, so
-     video and cover can never get two different looks (user, 2026-10-28: "不要有两种")
-  3. lay it out as a 3 s, 30 fps clip with the cover at frame 46 (1.533 s, mid-clip like a camera Live Photo): the last
-     --burst seconds of the motion (default: where 95% of the change toward the cover happens) are sped up into the 8
-     frames the Lock Screen shows; the rest runs before them, and the clip mirrors back after the cover (Photos plays it all)
-  4. encode it like a seller's Live Photo wallpaper that animates on the user's phone: 1080x1920 H.264, full range, 30 fps,
-     no B-frames, plus the metadata tracks of a real iPhone Live Photo (scripts/assets/live_photo_metadata.mov, muxed by
-     scripts/live_photo_mux.swift); a narrower frame is padded with its edge colour (the phone crops 9:16 to its screen anyway)
-  5. the cover is frame 46 itself, raw video RGB as JPEG with the Rec.709 "HDTV" ICC profile, so the phone shows photo and
-     video with the same tone curve (an sRGB cover looked darker); no upscaling, no zoom compensation - the motion ends
-     exactly on the photo, so nothing jumps
-  6. verify: the cover as the phone shows it (ICC-managed) and the still frame as Apple decodes the video must agree
-     within 1 level per channel, or nothing is delivered
-  7. pair with makelive into a .pvt, report the checks before/after and save a QA sheet under output/records/live-photo/
-Personal-use copies can also have the platform's visible "AI生成" label filled from the original still
-(--label-box with --still); "AI生成" always stays in the cover's metadata.
+默认读取 assets/live-photo/current-device.json 中当前用户手机已验收的配置，
+按主要动作区域的实际位移重排，并用亚像素双向光流合成中间位置。
+源视频长度不限于三秒；输出沿用90帧/30fps、封面第46帧的兼容封装。
+完整规则与人工验收：references/live-photo-workflow.md。
 
-Run with the video-tools Python (OpenCV, makelive):
-    .venv-video/bin/python scripts/live_photo.py clip.mp4 --title 揉眼睛 --mode once
-    .venv-video/bin/python scripts/live_photo.py clip.mov --title 摘眼罩 --mode reverse --seconds 4 \\
-        --label-box 238,1820,860,2034 --still still.jpg
-Output: <destination>/<YYYY-MM-DD>/<title>实况_<YYYYMMDD>/ with 实况壁纸.pvt, the preview posters and (with
---post-intro) the Android video, 4K still and 上传信息 from live_set.py
+    .venv-video/bin/python scripts/live_photo.py clip.mp4 --title 主题 --mode once
+    .venv-video/bin/python scripts/live_photo.py clip.mp4 --title 主题 --mode reverse --colour-reference 原图.png
+
+不会调用生成接口或上传网盘。每套输出原视频、三张预览实况、锁屏实况和静态图；
+不满足质量检查时中止。新成品仍须检查伪影和所需动作，不能把默认配置等同于全部已验收。
 """
 import argparse
+import hashlib
+import io
 import json
 import re
 import shutil
@@ -44,24 +25,27 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageCms
 
 ROOT = Path(__file__).resolve().parents[1]
 MAKELIVE = ROOT/'.venv-video'/'bin'/'makelive'
 MUX, MUX_SRC = ROOT/'.venv-video'/'bin'/'live-photo-mux', ROOT/'scripts'/'live_photo_mux.swift'
 TEMPLATE = ROOT/'scripts'/'assets'/'live_photo_metadata.mov'  # metadata tracks of a real iPhone Live Photo (iOS 17)
-HDTV_ICC = ROOT/'scripts'/'assets'/'rec709_hdtv.icc'
-# Timeline of the template: 90 frames at 30 fps, still-image time at frame 46. The Lock Screen shows frames 38-46.
+DEFAULT_PROFILE = ROOT/'assets'/'live-photo'/'current-device.json'
+# 输入来自Pillow/RGB帧，使用同一sRGB传递函数，不能只把sRGB数值贴成709。
+RGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+# 封装为90帧/30fps，封面46；LOCK_FRAMES=8只供历史legacy对照，当前配置单独保存。
 FPS, FRAMES, STILL, LOCK_FRAMES = 30, 90, 46, 8
 OUT_W, OUT_H = 1080, 1920
 RECORDS = ROOT/'output'/'records'/'live-photo'
 APPROACH = 'approach.mkv'  # in the records folder: the motion at real speed, read by live_preview.py
-# A drift or flicker below these (8-bit levels, on still pixels) is invisible on a phone.
+# 8位静止像素的质量阈值；不等同于手机切回静态时已无亮度变化。
 DRIFT_LIMIT, FLICKER_LIMIT = 2.0, 1.0
 FLOW_SMOOTH = 4.0  # px; Gaussian sigma on the optical flow used to move the label fill
 LABEL_ERROR_LIMIT = 12.0  # the rub-eye clip's patch ring error was 5–7 with nothing moving under the label
 COVER_MATCH_LIMIT = 1.0  # levels per channel between the cover and the still frame, both as Apple renders them
 BURST_SHARE = 0.95  # auto --burst: the tail of the motion that holds this share of the change toward the cover
+WINDOW_SHARE_MIN = 0.8  # below this the Lock Screen window misses most of the motion (0.39 on the motionless 2026-11-14 clip)
 MAX_SPEEDUP = 4.5  # fastest the user approved on the phone (rub eyes; the mask push looked good at 3x)
 AI_NOTE = 'AI生成'      # kept in the files' metadata whether or not a visible label was removed
 
@@ -74,12 +58,19 @@ def run(cmd, **kw):
     return out
 
 
-def probe(video):
+def probe(video, include_duration=False):
     err = subprocess.run(['ffmpeg', '-hide_banner', '-i', video], capture_output=True, text=True).stderr
     m = re.search(r'Video:.*?(\d{2,5})x(\d{2,5}).*?([\d.]+) fps', err)
     if not m:
         raise RuntimeError(f'cannot read video stream from {video}')
-    return int(m[1]), int(m[2]), float(m[3])
+    size_fps = (int(m[1]), int(m[2]), float(m[3]))
+    if include_duration:
+        duration = re.search(r'Duration: (\d+):(\d+):([\d.]+)', err)
+        if not duration:
+            raise RuntimeError(f'cannot read video duration: {video}')
+        hours, minutes, seconds = map(float, duration.groups())
+        return (*size_fps, hours*3600+minutes*60+seconds)
+    return size_fps
 
 
 def read_frames(video, start, seconds, size):
@@ -125,6 +116,62 @@ def colour_fits(frames, ref):
     # No temporal smoothing: each fit uses tens of thousands of still pixels, so it is already stable (0.4–0.6
     # levels of residual flicker in tests), while smoothing lagged behind real drift and added up to 3 levels.
     return np.array(fits)  # (frames, 3, 2)
+
+
+def reference_lut(source, reference):
+    """同构图首帧与原图建立固定色调表，全片共用，避免逐帧校色引入闪烁。"""
+    if source.shape != reference.shape or source.ndim != 3 or source.shape[2] != 3:
+        raise ValueError('颜色参考必须与首帧尺寸一致且为 RGB')
+    lut = np.empty((3, 256), np.uint8)
+    for c in range(3):
+        x, y = source[..., c].ravel(), reference[..., c].ravel()
+        order = np.argsort(x, kind='stable')
+        xs, ys = x[order], y[order]
+        starts = np.searchsorted(xs, np.arange(257))
+        values = np.full(256, np.nan)
+        minimum = min(200, max(2, len(x)//1000))
+        for v in range(256):
+            a, b = starts[v:v+2]
+            if b-a >= minimum:
+                values[v] = np.median(ys[a:b])
+        valid = np.isfinite(values)
+        if valid.sum() < 2:
+            raise ValueError('首帧有效色阶不足，无法可靠匹配原图')
+        values = np.interp(np.arange(256), np.flatnonzero(valid), values[valid])
+        values = np.convolve(np.pad(values, 4, mode='edge'), np.ones(9)/9, mode='valid')
+        lut[c] = np.clip(np.rint(np.maximum.accumulate(values)), 0, 255).astype(np.uint8)
+    return lut
+
+
+def apply_reference_lut(frames, lut):
+    """只做固定逐通道映射，不改变帧序、构图和运动。"""
+    return np.stack([lut[c][frames[..., c]] for c in range(3)], axis=-1)
+
+
+def match_reference_video(video, reference_path, destination):
+    """保留原片，保存全长校色中间片，供成品视频、实况及预览共用。"""
+    w, h, fps = probe(str(video))
+    raw = run(['ffmpeg', '-v', 'error', '-i', str(video), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']).stdout
+    frames = np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3)
+    if len(frames) < 2:
+        raise ValueError('原片帧数不足')
+    with Image.open(reference_path) as image:
+        reference = np.asarray(image.convert('RGB').resize((w, h), Image.Resampling.BOX))
+    # 图生视频首帧与输入原图同构图；其他姿态的图片不适合用作此参数。
+    lut = reference_lut(frames[0], reference)
+    first = apply_reference_lut(frames[0], lut)
+    info = {'reference': str(Path(reference_path).resolve()), 'source_video': str(Path(video).resolve()),
+            'corrected_video': str(destination.resolve()), 'frames': len(frames), 'fps': fps,
+            'first_frame_mae_before': round(float(np.abs(frames[0].astype(float)-reference).mean()), 3),
+            'first_frame_mae_after': round(float(np.abs(first.astype(float)-reference).mean()), 3),
+            'lut': lut.tolist()}
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    corrected = np.empty_like(frames)
+    for i, frame in enumerate(frames):
+        corrected[i] = apply_reference_lut(frame, lut)
+    save_approach(corrected, fps, destination)
+    destination.with_suffix('.json').write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+    return info
 
 
 def remove_label(frames, box, still_path, ref=-1, pad=10, ring=40):
@@ -234,28 +281,229 @@ def checks(frames, mask, key=-1):
             'start_vs_end': round(float(np.abs(frames[0].astype(np.float32)-frames[-1]).mean()), 2)}
 
 
-def burst_frames(frames, fps, share=BURST_SHARE):
+def burst_frames(frames, fps, share=BURST_SHARE, window_frames=LOCK_FRAMES, region=None):
     """How many source frames before the cover hold `share` of the change toward it (they go in the Lock Screen window)."""
+    if region is not None:
+        arc = motion_progress(frames, region)
+        first = max(0, int(np.searchsorted(arc, 1-share))-1)
+        return len(frames)-1-first
     small = frames[:, ::8, ::8].astype(np.float32)
     dist = np.abs(small-small[-1]).mean((1, 2, 3))
     far = np.nonzero(dist >= share*dist.max())[0]
     tail = len(frames)-1-int(far.max()) if len(far) else LOCK_FRAMES
-    return int(np.clip(tail, LOCK_FRAMES, int(MAX_SPEEDUP*LOCK_FRAMES*fps/FPS)))  # cap in output speed
+    return int(np.clip(tail, window_frames, int(MAX_SPEEDUP*window_frames*fps/FPS)))  # cap in output speed
 
 
-def lock_screen_timeline(frames, burst):
+def window_share(frames, burst):
+    """Share of the clip's change toward the cover that the Lock Screen window still has to show (1 = all of it).
+    Low when the clip rests on the cover pose longer than the window can hold: the phone then plays a still."""
+    small = frames[:, ::8, ::8].astype(np.float32)
+    dist = np.abs(small-small[-1]).mean((1, 2, 3))
+    return float(dist[max(0, len(frames)-1-burst)]/dist.max()) if dist.max() > 0 else 0.0
+
+
+def load_playback_profile(path=DEFAULT_PROFILE):
+    """默认加载随项目保存的已验收配置，不依赖临时录屏目录。"""
+    if str(path) == 'legacy':
+        return None
+    profile = json.loads(Path(path).read_text(encoding='utf-8'))
+    playback_profile(profile)
+    output = profile.get('output', {})
+    if any(output.get(k, v) != v for k, v in {'fps': FPS, 'frames': FRAMES, 'still_frame': STILL}.items()):
+        raise ValueError('播放配置与当前实况封装模板不兼容')
+    return profile
+
+
+def validate_source_frames(frames):
+    """拦截全黑闪帧与疑似切镜，不把不连续片段默认为一个动作。"""
+    if frames.ndim != 4 or frames.shape[-1] != 3 or len(frames) < 2:
+        raise ValueError('有效RGB源帧不足')
+    step = max(1, max(frames.shape[1:3])//128)
+    small = frames[:, ::step, ::step].astype(np.float32)
+    black = np.flatnonzero(frames.max((1, 2, 3)) < 3)
+    if len(black):
+        raise ValueError(f'片段中包含接近全黑的帧{black.tolist()}，请先核对或重选连续动作片段')
+    changes = np.abs(np.diff(small, axis=0)).mean((1, 2, 3))
+    cuts = np.flatnonzero(changes > 40)+1
+    if len(cuts):
+        raise ValueError(f'第{cuts.tolist()}帧疑似切镜或大幅跳变，不能直接当作连续动作处理')
+    return {'frames': len(frames), 'black_frames': [], 'suspected_cuts': [],
+            'largest_mean_frame_change': round(float(changes.max()), 3)}
+
+
+def detect_motion_region(frames):
+    """按本片最明显的连续运动区域定位，不套用蓝鱼的手臂坐标。"""
+    import cv2
+    h, w = frames.shape[1:3]
+    step = max(1, max(h, w)//320)
+    small = frames[:, ::step, ::step].astype(np.float32)
+    energy = small.std(axis=0).mean(axis=2)
+    mask = (energy > max(1.5, float(energy.max())*.28)).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    candidates = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= 8]
+    if not candidates:
+        raise ValueError('未检测到明确动作区域，请换连续动作片段或显式指定--motion-region')
+    chosen = max(candidates, key=lambda i: float(energy[labels == i].sum()))
+    ys, xs = np.where(labels == chosen)
+    margin = max(8, round(min(h, w)*.05))
+    return (max(0, int(xs.min())*step-margin), max(0, int(ys.min())*step-margin),
+            min(w, (int(xs.max())+1)*step+margin), min(h, (int(ys.max())+1)*step+margin))
+
+
+def resolve_input_settings(args, profile):
+    """只对完全相同的已验收源片复用裁剪和参考图，其他视频逐片选择。"""
+    recipe = (profile or {}).get('reference_recipe', {})
+    known = False
+    source = Path(args.video)
+    if recipe and source.stat().st_size == recipe.get('source_bytes'):
+        digest = hashlib.sha256()
+        with source.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(chunk)
+        known = digest.hexdigest() == recipe.get('source_sha256')
+    baseline = recipe if known else {}
+    if args.start is not None and (not np.isfinite(args.start) or args.start < 0):
+        raise ValueError('片段起点必须为非负数')
+    if args.seconds is not None and (not np.isfinite(args.seconds) or args.seconds <= 0):
+        raise ValueError('片段时长必须为正数')
+    args.mode = args.mode or baseline.get('mode', 'once')
+    args.start = args.start if args.start is not None else baseline.get('start', 0.0)
+    args.seconds = args.seconds if args.seconds is not None else baseline.get('seconds')
+    if known and not args.colour_reference:
+        args.colour_reference = str(ROOT/recipe['colour_reference_asset'])
+    return baseline
+
+
+def verify_encoded_structure(video):
+    """对实际编码文件检查帧数、尺寸和黑帧，不只检查内存数组。"""
+    w, h, fps = probe(str(video))
+    raw = run(['ffmpeg', '-v', 'error', '-i', str(video), '-map', '0:v:0', '-vf', 'scale=1:1',
+               '-vsync', '0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']).stdout
+    levels = np.frombuffer(raw, np.uint8).reshape(-1, 3)
+    if (w, h) != (OUT_W, OUT_H) or abs(fps-FPS) > .001 or len(levels) != FRAMES:
+        raise RuntimeError(f'实况编码结构不符：{w}x{h}，{fps}fps，{len(levels)}帧')
+    if (levels.max(1) < 2).any():
+        raise RuntimeError('实况编码后出现接近全黑的帧，未交付')
+    return {'size': [w, h], 'fps': fps, 'frames': len(levels), 'black_frames': []}
+
+
+def playback_profile(profile):
+    """验证实测播放曲线，首末是封装帧位，时间是录屏中的相对时间。"""
+    indexes = np.asarray(profile['video_frame_indexes'], dtype=int)
+    elapsed = np.asarray(profile['observed_elapsed_seconds'], dtype=float)
+    if (len(indexes) < 3 or len(indexes) != len(elapsed) or indexes[0] < 1
+            or indexes[-1] != STILL or not (np.diff(indexes) == 1).all()
+            or not np.isfinite(elapsed).all() or not (np.diff(elapsed) > 0).all()):
+        raise ValueError('播放校准必须是连续递增帧位，结束于封面帧，时间严格递增')
+    return indexes, (elapsed-elapsed[0])/(elapsed[-1]-elapsed[0])
+
+
+def motion_progress(frames, region):
+    """以指定动作区域的光流位移累计进度，避免把原片的减速原样保留。"""
+    import cv2
+    x0, y0, x1, y1 = region
+    h, w = frames.shape[1:3]
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        raise ValueError('动作区域必须位于源视频内')
+    scale = min(1, 400/max(x1-x0, y1-y0))
+    size = (max(32, round((x1-x0)*scale)), max(32, round((y1-y0)*scale)))
+    grey = [cv2.cvtColor(cv2.resize(f[y0:y1, x0:x1], size), cv2.COLOR_RGB2GRAY) for f in frames]
+    speeds = []
+    for a, b in zip(grey, grey[1:]):
+        flow = cv2.calcOpticalFlowFarneback(a, b, None, .5, 3, 21, 3, 5, 1.2, 0)
+        values = np.linalg.norm(flow, axis=2).ravel()
+        k = max(64, len(values)//30)
+        speeds.append(float(np.partition(values, -k)[-k:].mean()))
+    speeds = np.asarray(speeds)
+    if not len(speeds) or speeds.max() < .05:
+        raise ValueError('动作区域中未检测到足够位移，不能建立连续速度曲线')
+    # 极短的低运动段保留微小时间，避免时间戳重叠；不删掉动作内容。
+    distance = np.r_[0, np.cumsum(np.maximum(speeds, speeds.max()*.01))]
+    return distance/distance[-1]
+
+
+def resample_motion(frames, positions):
+    """以亚像素双向光流变形取样，避免整数运动矢量造成小位移忽快忽慢。"""
+    import cv2
+    n, h, w, _ = frames.shape
+    positions = np.asarray(positions, dtype=float)
+    if (n < 2 or len(positions) < 2 or not np.isfinite(positions).all()
+            or abs(positions[0]) > 1e-6 or abs(positions[-1]-(n-1)) > 1e-6
+            or not (np.diff(positions) > 0).all()):
+        raise ValueError('运动取样位置须从首帧严格递增到末帧')
+    scale = min(1, 960/max(w, h))
+    small = (max(32, round(w*scale)), max(32, round(h*scale)))
+    grey = [cv2.cvtColor(cv2.resize(f, small), cv2.COLOR_RGB2GRAY) for f in frames]
+    engine = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    gy, gx = np.mgrid[:h, :w].astype(np.float32)
+    last_pair, forward, backward = None, None, None
+    result = []
+    for position in positions:
+        i = min(int(position), n-2)
+        alpha = float(position-i)
+        if alpha < 1e-6:
+            result.append(frames[i].copy())
+            continue
+        if alpha > 1-1e-6:
+            result.append(frames[i+1].copy())
+            continue
+        if i != last_pair:
+            def flow(a, b):
+                field = engine.calc(a, b, None)
+                field = cv2.resize(field, (w, h))
+                field[..., 0] *= w/small[0]
+                field[..., 1] *= h/small[1]
+                return field
+            forward, backward = flow(grey[i], grey[i+1]), flow(grey[i+1], grey[i])
+            last_pair = i
+        a = cv2.remap(frames[i].astype(np.float32), gx-alpha*forward[..., 0], gy-alpha*forward[..., 1],
+                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        b = cv2.remap(frames[i+1].astype(np.float32), gx-(1-alpha)*backward[..., 0], gy-(1-alpha)*backward[..., 1],
+                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        result.append(np.clip(np.rint(a*(1-alpha)+b*alpha), 0, 255).astype(np.uint8))
+    return np.stack(result)
+
+
+def resample_by_motion(frames, progress, region):
+    """按位移进度重排；去掉几乎无位移的内部参考帧，避免插值器延续停顿。"""
+    arc = motion_progress(frames, region)
+    steps = np.diff(arc)
+    keep = np.r_[0, np.flatnonzero(steps > steps.max()*.02)+1]
+    if keep[-1] != len(frames)-1:
+        # 最后仍使用原始收尾姿态，而不多插入一个几乎相同的静止参考。
+        keep[-1] = len(frames)-1
+    positions = np.interp(progress, arc[keep], np.arange(len(keep)))
+    return resample_motion(frames[keep], positions)
+
+
+def lock_screen_timeline(frames, burst, fps=FPS, profile=None, motion_region=None):
     """90 frames with the cover at STILL: the last `burst` source frames squeezed into the Lock Screen window, the rest
-    before them, then the approach mirrored back."""
+    before them, then the approach mirrored back. The lead-in is never slower than real speed: a short segment holds
+    its first frame instead of being stretched, because repeated frames inside the motion show as stutter on the
+    phone (user, 2026-11-14: "有几处轻微的停顿")."""
     last = len(frames)-1
     burst = min(burst, last)
+    if profile is not None:
+        indexes, progress = playback_profile(profile)
+        lead = int(indexes[0])
+        before = last-burst
+        step = max(before/lead, fps/FPS)
+        prefix = frames[np.rint(np.clip(before-step*np.arange(lead, 0, -1), 0, None)).astype(int)]
+        # 按录屏中实际经历的时间分配动作，抵消手机接近封面时的逐渐减速。
+        tail = (resample_by_motion(frames[before:], progress, motion_region) if motion_region is not None
+                else resample_motion(frames[before:], progress*burst))
+        head = np.concatenate([prefix, tail])
+        return np.concatenate([head, head[-2::-1]])[:FRAMES]
     lead = STILL-LOCK_FRAMES
-    idx = np.concatenate([np.linspace(0, last-burst, lead, endpoint=False), np.linspace(last-burst, last, LOCK_FRAMES+1)])
+    before = last-burst
+    step = max(before/lead, fps/FPS)
+    idx = np.concatenate([np.clip(before-step*np.arange(lead, 0, -1), 0, None), np.linspace(before, last, LOCK_FRAMES+1)])
     head = frames[np.round(idx).astype(int)]
     return np.concatenate([head, head[-2::-1]])[:FRAMES]
 
 
 def encode(frames, path, size=(OUT_W, OUT_H)):
-    """1080x1920 H.264 full range at 30 fps, no B-frames, muxed with the iPhone Live Photo metadata template.
+    """1080x1920 H.264 full range sRGB transfer / BT709 matrix at 30 fps, no B-frames, muxed with the iPhone Live Photo metadata template.
     (size: the desk preview is 1080x1440 like the static set's posters.)"""
     out_w, out_h = size
     if not MUX.is_file() or MUX.stat().st_mtime < MUX_SRC.stat().st_mtime:
@@ -271,23 +519,23 @@ def encode(frames, path, size=(OUT_W, OUT_H)):
     run(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{w}x{h}', '-r', str(FPS), '-i', '-',
          '-vf', vf + ',scale=out_color_matrix=bt709:out_range=pc,format=yuvj420p', '-an',
          '-c:v', 'libx264', '-profile:v', 'high', '-crf', '14', '-preset', 'slow', '-bf', '0',
-         '-video_track_timescale', '600', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+         '-video_track_timescale', '600', '-color_primaries', 'bt709', '-color_trc', 'iec61966-2-1', '-colorspace', 'bt709',
          '-color_range', 'pc', str(raw)], input=frames.tobytes())
     run([str(MUX), 'mux', str(raw), str(TEMPLATE), str(path)])
     raw.unlink()
 
 
 def write_cover(video, path, frame=STILL):
-    """The cover is the still frame of the encoded video: raw RGB with the Rec.709 profile, i.e. the video's tone curve."""
+    """The cover is the still frame of the encoded video: raw RGB with the same sRGB transfer function as the video."""
     png = path.with_suffix('.png')
     run(['ffmpeg', '-v', 'error', '-y', '-i', str(video), '-vf',
          f'select=eq(n\\,{frame}),scale=in_color_matrix=bt709:in_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24',
          '-frames:v', '1', str(png)])
-    Image.open(png).convert('RGB').save(path, quality=97, subsampling=0, icc_profile=HDTV_ICC.read_bytes())
+    Image.open(png).convert('RGB').save(path, quality=97, subsampling=0, icc_profile=RGB_ICC)
     png.unlink()
 
 
-def cover_vs_video(video, cover, index=STILL):
+def cover_vs_video(video, cover, index=STILL, details=False):
     """Mean per-channel difference between the still frame as Apple decodes the video and the cover as the phone
     shows it (its ICC profile applied), both rendered to sRGB with Core Graphics."""
     import AVFoundation
@@ -309,7 +557,88 @@ def cover_vs_video(video, cover, index=STILL):
     photo = Quartz.CGImageSourceCreateImageAtIndex(
         Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(cover)), None), 0, None)
     v, c = pixels(frame).astype(np.float32), pixels(photo).astype(np.float32)
-    return [round(float(d), 2) for d in (v-c).reshape(-1, 3).mean(0)]
+    metrics = colour_match_metrics(v, c)
+    return metrics if details else metrics['mean_rgb']
+
+
+
+def colour_match_metrics(video_rgb, still_rgb):
+    """检查局部和中间调，避免正负误差抵消、白墙淹没主体变化。"""
+    v, c = np.asarray(video_rgb, np.float32), np.asarray(still_rgb, np.float32)
+    if v.shape != c.shape or v.ndim != 3 or v.shape[2] != 3:
+        raise ValueError('视频帧与静态图必须是同尺寸RGB')
+    delta = v-c
+    midtones = (c.mean(2) > 25) & (c.mean(2) < 235)
+    tile_max = 0.0
+    for row in np.array_split(delta, min(12, len(delta)), axis=0):
+        for tile in np.array_split(row, min(12, delta.shape[1]), axis=1):
+            tile_max = max(tile_max, float(abs(tile.mean((0, 1))).max()))
+    return {'mean_rgb': np.round(delta.mean((0, 1)), 3).tolist(),
+            'absolute_mean': round(float(abs(delta).mean()), 3),
+            'midtones_mae': round(float(abs(delta[midtones]).mean()), 3) if midtones.any() else 0.0,
+            'tile_mean_max': round(tile_max, 3),
+            'pixel_error_p95': round(float(np.percentile(abs(delta).mean(2), 95)), 3)}
+
+
+
+def validate_colour_match(metrics):
+    """封面和预览共用同一局部明暗验收门。"""
+    if (max(map(abs, metrics['mean_rgb'])) > COVER_MATCH_LIMIT
+            or metrics['tile_mean_max'] > 2 or metrics['midtones_mae'] > 2):
+        raise RuntimeError(f'封面/视频局部明暗不一致，未交付：{metrics}')
+
+
+
+
+def primary_live_package(folder):
+    """识别时间序列号成品，兼容历史名称，排除展示预览。"""
+    packages = [p for p in Path(folder).glob('*.pvt') if p.is_dir() and
+                (p.name.startswith('实况壁纸') or re.fullmatch(r'\d{8}-\d{6}-\d{3}_live\.pvt', p.name))]
+    if len(packages) > 1:
+        raise ValueError('动态作品只能保留一份最终实况包')
+    return packages[0] if packages else None
+
+
+def verify_colour_set(folder, still_name, video_name):
+    """实际交付文件的强制色彩门，检查视频标记、ICC及配对后的封面明暗。"""
+    folder = Path(folder)
+    packages = sorted(folder.glob('*.pvt'))
+    primary = primary_live_package(folder)
+    if primary is None:
+        raise RuntimeError('色彩统一检测缺少主实况')
+    videos = [folder/video_name, *(p/'live.mov' for p in packages)]
+    images = [folder/still_name, *(p/'live.jpg' for p in packages)]
+    result = {'status': 'passed', 'encoding': 'sRGB', 'videos': {}, 'images': {}, 'cover_matches': {}}
+    for path in videos:
+        output = run(['ffmpeg', '-hide_banner', '-i', str(path), '-map', '0:v:0', '-c', 'copy',
+                      '-bsf:v', 'trace_headers', '-f', 'null', '-'], text=True).stderr
+        headers = re.findall(r'Video:.*', output)
+        tags = {key: set(map(int, re.findall(r'\b'+key+r'\s+[01]+ = (\d+)', output)))
+                for key in ('colour_primaries', 'transfer_characteristics', 'matrix_coefficients')}
+        if (not headers or any('bt709/bt709/iec61966-2-1' not in h for h in headers)
+                or tags != {'colour_primaries': {1}, 'transfer_characteristics': {13}, 'matrix_coefficients': {1}}):
+            raise RuntimeError(f'色彩统一检测失败：{path.name}容器/码流不是统一sRGB色彩标记')
+        result['videos'][str(path.relative_to(folder))] = 'primaries=1, transfer=13, matrix=1'
+    # 用灰阶和彩色立方体核对ICC实际效果，不只相信配置的名字。
+    cube = np.array(np.meshgrid(*([np.array([0, 32, 64, 96, 128, 160, 192, 224, 255], np.uint8)]*3)),
+                    np.uint8).reshape(3, -1).T.reshape(27, 27, 3)
+    for path in images:
+        with Image.open(path) as image:
+            icc = image.info.get('icc_profile')
+        if not icc:
+            raise RuntimeError(f'色彩统一检测失败：{path.name}缺少ICC')
+        converted = np.asarray(ImageCms.profileToProfile(Image.fromarray(cube),
+            ImageCms.ImageCmsProfile(io.BytesIO(icc)), ImageCms.createProfile('sRGB'), outputMode='RGB'))
+        error = int(abs(converted.astype(int)-cube.astype(int)).max())
+        if error > 1:
+            raise RuntimeError(f'色彩统一检测失败：{path.name}的ICC不是统一sRGB，色块最大偏差{error}')
+        result['images'][str(path.relative_to(folder))] = {'icc_srgb_max_error': error}
+    for package in packages:
+        index = STILL if package == primary else FRAMES-1
+        metrics = cover_vs_video(package/'live.mov', package/'live.jpg', index, details=True)
+        validate_colour_match(metrics)
+        result['cover_matches'][package.name] = metrics
+    return result
 
 
 def save_approach(frames, fps, path):
@@ -320,9 +649,13 @@ def save_approach(frames, fps, path):
 
 
 def qa_sheet(before, after, path):
-    idx = np.round(np.linspace(0, len(after)-1, 6)).astype(int)
-    row = lambda fs: np.concatenate([np.asarray(Image.fromarray(fs[i]).resize((180, round(180*fs.shape[1]/fs.shape[2]))))
-                                     for i in idx], 1)
+    """分别按两段各自长度取首尾样本，短源片也能生成完整检查图。"""
+    def row(frames):
+        if not len(frames):
+            raise ValueError('检查图不能使用空帧序列')
+        indexes = np.rint(np.linspace(0, len(frames)-1, 6)).astype(int)
+        return np.concatenate([np.asarray(Image.fromarray(frames[i]).resize(
+            (180, round(180*frames.shape[1]/frames.shape[2])))) for i in indexes], 1)
     Image.fromarray(np.concatenate([row(before), row(after)], 0)).save(path, quality=90)
 
 
@@ -330,19 +663,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('video', help='Downloaded image-to-video clip (mp4/mov)')
     ap.add_argument('--title', required=True)
-    ap.add_argument('--mode', choices=['pingpong', 'once', 'reverse'], default='pingpong')
-    ap.add_argument('--start', type=float, default=0.0, help='Segment start in seconds')
-    ap.add_argument('--seconds', type=float, help='Segment length (default 1.5 for pingpong, else 3)')
+    ap.add_argument('--mode', choices=['pingpong', 'once', 'reverse'], help='一次连续动作默认once；已验收参考源片自动复用方向')
+    ap.add_argument('--start', type=float, help='Segment start in seconds')
+    ap.add_argument('--seconds', type=float, help='连续动作时长；默认使用起点至源片末尾，不强制截成3秒')
     ap.add_argument('--burst', type=float,
-                    help='Seconds of motion before the cover to speed up into the 0.27 s the Lock Screen plays '
+                    help='Seconds of motion before the cover to place in the calibrated playback window '
                          f'(default: the tail holding {round(BURST_SHARE*100)}%% of the change, at most {MAX_SPEEDUP}x fast; tested 0.8 s for a mask push, 1.2 s for rub eyes)')
+    ap.add_argument('--colour-reference', help='图生视频输入原图：首帧须同构图；全片固定校色，五样成品共用')
+    ap.add_argument('--playback-profile', default=str(DEFAULT_PROFILE), help='默认使用当前手机已验收配置；可指定其他曲线JSON，legacy只用于历史对照')
+    ap.add_argument('--motion-region', help='与--playback-profile合用：源视频动作区域x0,y0,x1,y1，按实际位移修正原片速度起伏')
     ap.add_argument('--no-repair', action='store_true', help='Skip the brightness/colour repair (checks still run)')
     ap.add_argument('--label-box', help='Personal use only: platform label box x0,y0,x1,y1 in video pixels to fill from --still')
     ap.add_argument('--still', help='The original still the clip was generated from (fills the label box)')
     ap.add_argument('--destination', default=str(Path.home()/'Desktop'/'壁纸作品'))
     ap.add_argument('--timezone', default='Asia/Shanghai')
-    ap.add_argument('--no-preview', action='store_true', help='Skip the preview posters (01-实况预览, 02-锁屏主屏对比)')
-    ap.add_argument('--post-intro', help='Make the whole set (scripts/live_set.py): 3 s video source, 4K still and 上传信息 '
+    ap.add_argument('--no-preview', action='store_true', help='Skip the preview posters (01-实况预览, 02-锁屏预览, 03-全屏预览)')
+    ap.add_argument('--post-intro', help='Also write 上传信息 (scripts/live_set.py) '
                                          'with these intro lines; local only, not uploaded')
     ap.add_argument('--post-tags', help='Theme hashtags for 上传信息 (with --post-intro)')
     a = ap.parse_args()
@@ -359,24 +695,67 @@ def main():
             ap.error('--label-box must be x0,y0,x1,y1')
         if not a.still or not Path(a.still).is_file():
             ap.error('--label-box needs --still, the original image the clip was generated from')
-    seconds = a.seconds or (1.5 if a.mode == 'pingpong' else 3.0)
+    profile = load_playback_profile(a.playback_profile)
+    baseline = resolve_input_settings(a, profile)
+    motion_region = tuple(baseline['motion_region']) if baseline else None
+    if a.motion_region:
+        if a.playback_profile == 'legacy':
+            ap.error('--motion-region requires a calibrated playback profile')
+        try:
+            motion_region = tuple(map(int, a.motion_region.split(',')))
+            if len(motion_region) != 4:
+                raise ValueError()
+        except ValueError:
+            ap.error('--motion-region must be x0,y0,x1,y1')
+    window_frames = len(playback_profile(profile)[0])-1 if profile else LOCK_FRAMES
 
-    w, h, fps = probe(a.video)
+    original_video = a.video
+    colour_reference = None
+    if a.colour_reference:
+        if not Path(a.colour_reference).is_file():
+            ap.error(f'colour reference not found: {a.colour_reference}')
+        work = ROOT/'output'/'live-colour'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        colour_reference = match_reference_video(a.video, a.colour_reference, work/'corrected.mkv')
+        a.video = str(work/'corrected.mkv')
+    w, h, fps, duration = probe(a.video, include_duration=True)
+    if a.start >= duration:
+        raise ValueError('片段起点不在源片时长内')
+    seconds = a.seconds if a.seconds is not None else duration-a.start
     source = arrange(read_frames(a.video, a.start, seconds, (w, h)), a.mode)
+    source_checks = validate_source_frames(source)
     key = -1  # the arranged segment ends on the cover pose
     frames, label = (remove_label(source, box, a.still, ref=key) if box else (source, None))
     mask = still_mask(frames)
     before = checks(frames, mask, key)
     fixed = frames if a.no_repair else apply_fits(frames, colour_fits(frames, frames[key]))
     after = checks(fixed, mask, key)
-    burst = round(a.burst*fps) if a.burst else burst_frames(fixed, fps)
-    timeline = lock_screen_timeline(fixed, burst)
-    report = {'video': a.video, 'mode': a.mode, 'start': a.start, 'seconds': seconds, 'frames': len(fixed), 'fps': fps,
-              'size': [w, h], 'before': before, 'after': after, 'repaired': not a.no_repair, 'label_removed': label,
+    if profile is not None and motion_region is None:
+        motion_region = detect_motion_region(fixed)
+    burst = (round(a.burst*fps) if a.burst else baseline['burst_frames'] if baseline
+             else burst_frames(fixed, fps, window_frames=window_frames, region=motion_region))
+    burst = min(burst, len(fixed)-1)
+    if burst < 1:
+        raise ValueError('动作窗口必须包含至少两个不同的源帧')
+    distance_share = (float(1-motion_progress(fixed, motion_region)[len(fixed)-1-burst])
+                      if motion_region is not None else None)
+    timeline = lock_screen_timeline(fixed, burst, fps, profile=profile, motion_region=motion_region)
+    approach = fixed.copy()
+    if profile is not None:
+        approach[-burst-1:] = resample_by_motion(fixed[-burst-1:], np.linspace(0, 1, burst+1), motion_region)
+    timeline_checks = checks(timeline[:STILL+1], mask, -1)
+    report = {'video': original_video, 'colour_reference': colour_reference, 'mode': a.mode, 'start': a.start, 'seconds': seconds, 'frames': len(fixed), 'fps': fps, 'actual_segment_seconds': round(len(fixed)/fps, 4),
+              'size': [w, h], 'source_checks': source_checks, 'reference_recipe_reused': bool(baseline), 'timeline_checks': timeline_checks, 'before': before, 'after': after, 'repaired': not a.no_repair, 'label_removed': label,
               'burst_frames': burst, 'burst_seconds': round(burst/fps, 2),
-              'lock_screen_speedup': round(burst/LOCK_FRAMES*FPS/fps, 1),
+              'lock_screen_speedup': round(burst/window_frames*FPS/fps, 1),
+              'playback_profile': profile, 'motion_region': motion_region, 'motion_sampling': 'motion_compensated' if profile else 'nearest',
+              'lock_screen_window_intervals': window_frames,
+              'profile_scope': profile.get('scope', 'custom') if profile else 'legacy_unverified',
+              'quality_status': 'computer_checks_pending_visual_review',
+              'device_verification': {'this_artifact': 'not_yet_verified', 'reference_profile': profile.get('status', 'custom') if profile else 'legacy_unverified'},
+              'lock_screen_motion_share': round(window_share(fixed, burst), 2),
+              'motion_distance_share': round(distance_share, 4) if distance_share is not None else None,
               'output': {'size': [OUT_W, OUT_H], 'fps': FPS, 'frames': FRAMES, 'still_frame': STILL,
-                         'cover': 'JPEG, still frame, Rec.709 HDTV ICC'}}
+                         'cover': 'JPEG, encoded still frame, sRGB ICC; video sRGB transfer / BT709 matrix'}}
     warnings = []
     if label and label['ring_error_max'] > LABEL_ERROR_LIMIT:
         warnings.append(f'label patch differs from its surroundings by {label["ring_error_max"]} levels; '
@@ -385,21 +764,31 @@ def main():
         warnings.append(f'brightness still drifts {after["drift_max"]} levels from the key frame')
     if after['flicker_max'] > FLICKER_LIMIT:
         warnings.append(f'frame-to-frame flicker {after["flicker_max"]} levels')
-    if len(fixed)/fps < 1.0:
-        warnings.append(f'segment is only {len(fixed)/fps:.2f}s; the lead-in before the Lock Screen window will be slow motion')
+    report['notes'] = ['short source segment: initial pose held to fill the template'] if len(fixed)/fps < 1.0 else []
     if report['lock_screen_speedup'] > MAX_SPEEDUP+0.05:
         warnings.append(f'the Lock Screen window plays the motion {report["lock_screen_speedup"]}x fast; try a shorter --burst')
+    if report['lock_screen_motion_share'] < WINDOW_SHARE_MIN:
+        warnings.append(f'the Lock Screen window shows only {report["lock_screen_motion_share"]:.0%} of the motion: the clip '
+                        'rests on the cover pose too long, so the phone plays almost a still - cut the rest with '
+                        '--start/--seconds (2026-11-14: a 1.5 s hold left the window motionless)')
+    if distance_share is not None and distance_share < WINDOW_SHARE_MIN and not baseline:
+        warnings.append(f'动作窗口只覆盖约{distance_share:.0%}的位移，需重选完整动作，不能只截后半段交付')
+    if timeline_checks['drift_max'] > DRIFT_LIMIT or timeline_checks['flicker_max'] > FLICKER_LIMIT:
+        warnings.append(f'retimed motion still has colour drift/flicker: {timeline_checks}')
     report['warnings'] = warnings
+    if warnings:
+        raise RuntimeError('实况质量检查未通过，未导出：'+'; '.join(warnings))
 
     stamp = datetime.now(ZoneInfo(a.timezone))
     safe = re.sub(r'[^\w\-一-鿿]', '-', a.title).strip('-')[:45] or 'wallpaper'
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
         encode(timeline, temp/'live.mov')
+        report['encoded_checks'] = verify_encoded_structure(temp/'live.mov')
         write_cover(temp/'live.mov', temp/'live.jpg')
-        report['cover_vs_video'] = cover_vs_video(temp/'live.mov', temp/'live.jpg')
-        if max(map(abs, report['cover_vs_video'])) > COVER_MATCH_LIMIT:
-            raise RuntimeError(f'cover and video differ by {report["cover_vs_video"]} levels (R,G,B); not delivered')
+        report['cover_match_details'] = cover_vs_video(temp/'live.mov', temp/'live.jpg', details=True)
+        report['cover_vs_video'] = report['cover_match_details']['mean_rgb']
+        validate_colour_match(report['cover_match_details'])
         if shutil.which('exiftool'):
             run(['exiftool', '-q', '-overwrite_original', f'-ImageDescription={AI_NOTE}', f'-XMP-dc:Description={AI_NOTE}',
                  str(temp/'live.jpg')])
@@ -419,18 +808,21 @@ def main():
             folder = day/f'{safe}实况-{n}_{stamp:%Y%m%d}'
             n += 1
         folder.mkdir(parents=True)
-        shutil.copytree(temp/'live.pvt', folder/'实况壁纸.pvt')
+        package_name = stamp.strftime('%Y%m%d-%H%M%S-%f')[:-3]+'_live.pvt'
+        shutil.copytree(temp/'live.pvt', folder/package_name)
+        report['output']['live_package'] = package_name
 
     records = RECORDS/folder.name
     records.mkdir(parents=True, exist_ok=True)
     qa_sheet(source, timeline[:STILL+1], records/'qa-before-after.jpg')
-    save_approach(fixed, fps, records/APPROACH)  # real-speed motion for scripts/live_preview.py
-    if not a.no_preview:  # the set's posters: 01 desk-phone Live Photo (replaces the static specs poster), 02 comparison
+    save_approach(approach, fps, records/APPROACH)  # real-speed motion for scripts/live_preview.py
+    if not a.no_preview:  # the set's posters: two Live Photos - 01 phone on a desk (replaces the static specs poster), 02 upright phone
         from live_preview import make_previews
         report['previews'] = make_previews(folder, a.timezone)
+    from live_set import make_assets, make_set  # the set's only video (原视频.mp4) and the upscaled still
+    report['set'] = make_assets(folder, a.video, a.mode)
     if a.post_intro:
-        from live_set import make_set
-        report['set'] = make_set(folder, a.title, a.post_intro, a.post_tags or '')
+        report['set'].update(make_set(folder, a.title, a.post_intro, a.post_tags or ''))
     (records/'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f"checks before {before} after {after}" + (f"; WARN {'; '.join(warnings)}" if warnings else ''), file=sys.stderr)
     # Keep recovery data until the separate cloud-delivery step succeeds.

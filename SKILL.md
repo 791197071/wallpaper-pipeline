@@ -1,6 +1,6 @@
 ---
 name: wallpaper-pipeline
-description: Show a low-resolution computer and phone wallpaper preview first; create final masters and export the device collection only after explicit user confirmation. Use for wallpaper collections and local wallpaper replacement, not generic image tasks.
+description: Preview and export wallpaper collections, or make personal iPhone Live Photo wallpapers from existing video. New artwork collections require preview approval before final production. Not for generic image editing.
 ---
 
 # Wallpaper pipeline — local templates
@@ -20,6 +20,8 @@ For delivery as native 4K (without --ai-upscale), also verify source provenance 
 After preview confirmation, lock both approved landscape and phone artwork files and the exact device crop boxes. Use that file directly as the final master; do not regenerate landscape artwork, generate a separate portrait, outpaint, or recompose. For AI artwork, the phone artwork is by default a separate 9:16 portrait draft made during preview from the landscape reference (same scene, palette and light), not a center crop: a 941px-high center crop is only about 530×941 and needs about 4.1×, while a separate portrait draft (about 941×1672) needs about 2.3× and keeps far more original detail. Show that actual portrait in the computer-left/phone-right composite using preview_master.py --phone-master. After confirmation, the phone master is that approved portrait file, or the exact center crop only when no separate portrait was made (photographic sources, or the user preferred the crop). Only the already approved local AI super-resolution, necessary target sizing and artifact-prevention finishing are allowed; no aesthetic retouching. These infer fine texture and may rewrite small local details, so disclose AI-enhanced 4K; framing, colors and layout must stay as approved. A 941px-high center crop needs approximately 4.09× for a 3840px-high phone; SeedVR2 permits a narrow 4.1× ceiling for such a locked crop. Never enlarge with interpolation to bypass a resolution check. Any requested creative revision returns to preview approval before export.
 
 ## Presentation wording
+
+用户2026-11-14要求：动态/实况壁纸的上传信息标题使用“4K高清动态壁纸{风格与主体}”，明确“动态壁纸”类型，不能写成“4K高清壁纸动态立体…”；静态壁纸沿用原有标题规则，不额外加类型字样。动态标题仍须符合20字上限。
 
 User preference (2026-10-31): do not add optional AI wording to wallpaper artwork, titles, filenames, or publishing copy. This is a presentation preference, not an instruction to strip or conceal provenance. Preserve generator-provided content credentials, provenance and watermarks; do not promise that generated files contain no hidden AI signals or cannot be detected. Keep truthful technical processing records and answer direct provenance questions accurately.
 
@@ -109,9 +111,10 @@ Order: create folders → upload wallpapers → create a public, permanent share
 Every full set gets 上传信息.txt, written by scripts/upload_info.py from the user's approved template. It contains 【壁纸标题】, 【正文】 and, at the end, 【网盘地址】; the user removed 【发布前确认】 (2026-10-16), so never add that section or other checklists to it. You write only the theme-specific parts from what is actually in the final wallpapers; the exporter adds the device sizes from the real export, plain "4K", the fixed closing line and the base tags. Per the user's preference, upload titles, body, tags and publishing notes must use only "4K", with no "AI 增强 4K" or AI-upscaling wording. Keep processing provenance in manifest.json and quality-report.md (under output/records); this publishing-copy preference does not authorize "原生4K" or "无损" claims.
 
 - 壁纸标题: `4K高清壁纸{风格特征与主体}`, at most 20 total characters; follow Presentation wording above. Describe the visible style and subject, not a slogan. Device support goes in the body. This is the only title in 上传信息.txt. Do not rewrite older completed collections unless requested.
-- --post-intro: two short paragraphs separated by an empty line. First: what is in the picture, concrete visible details with 1–2 emoji (e.g. 噜噜头顶小橘子🍊，噜妹戴着红蝴蝶结🎀 / 两只小胖崽脸贴脸、手牵手，在花丛里甜蜜依偎～). Second: palette and mood, plus how it sits on screen (clock space on the lock screen, icons not covering the subject) only if true for this crop.
+- --post-intro: required theme introduction, about 80–120 Chinese characters in two paragraphs separated by an empty line. First: what is in the picture, concrete visible details with 1–2 emoji (e.g. 噜噜头顶小橘子🍊，噜妹戴着红蝴蝶结🎀 / 两只小胖崽脸贴脸、手牵手，在花丛里甜蜜依偎～). Second: palette and mood, plus how it sits on screen (clock space on the lock screen, icons not covering the subject) only if true for this crop.
 - --post-use-case (optional): one use-case line that the exporter places right above the closing line, e.g. 和对象一人设一张，就是情侣壁纸啦🫶 for a couple theme.
 - --post-tags: 4–6 theme tags (style, color, mood, subject or character name); the exporter appends #手机壁纸 #4K壁纸 for phone-only, and adds #电脑壁纸 #平板壁纸 only for all-devices.
+- Before writing --title / --post-intro / --post-tags, follow「上传信息前的角色识别」below: identify the specific character with a web search; never guess.
 - Never write 原生4K, 无损, 免费下载 or 评论区领原图 unless the user asked for that distribution; never describe things not in the picture. Write Simplified Chinese.
 
 ## Execute
@@ -119,12 +122,12 @@ Every full set gets 上传信息.txt, written by scripts/upload_info.py from the
 Use Pillow and a Chinese-capable font. The host's bundled runtime is fine. Default destination is current user's Desktop/壁纸作品, grouped as <date>/<title>_<date>/ (see Collection folder layout); --destination handles redirected desktops. Default timezone Asia/Shanghai can be overridden. Always create a new dated collection directory.
 
 ```sh
-python3 /absolute/skill-root/scripts/export_collection.py --master /absolute/landscape.png --phone-master /absolute/portrait.png --title '主题'
+python3 /absolute/skill-root/scripts/export_collection.py --master /absolute/landscape.png --phone-master /absolute/portrait.png --title '主题' --post-intro '晨光照亮雪山的山脊，金色沿着山峰一点点铺开。\n\n暖金色和冷蓝色衬在一起，像把天刚亮时的安静留在了屏幕上。'
 ```
 
 When only one device crop is undersized, process it independently so already-sufficient device artwork is not altered. Locally extract the exact locked desktop, phone and tablet crops from the approved inputs and pass --master, --phone-master and --tablet-master respectively. --tablet-master is optional; omitting it retains the existing shared-landscape behavior. This is deterministic cropping, not creative recomposition.
 
-Only --master and --title are required. --phone-master is recommended when available. Add --ai-upscale for undersized AI-generated masters. The obsolete --phone-preview, --devices-preview, --comparison-preview inputs are removed: the exporter produces previews itself. --font overrides CJK font, --collection-id preserves an identifier during re-rendering. --post-intro/--post-tags fill 上传信息.txt.
+--master, --title and a nonempty --post-intro are required. --phone-master is recommended when available. Add --ai-upscale for undersized AI-generated masters. The obsolete --phone-preview, --devices-preview, --comparison-preview inputs are removed: the exporter produces previews itself. --font overrides CJK font, --collection-id preserves an identifier during re-rendering. --post-intro/--post-tags fill 上传信息.txt.
 
 The exporter first saves actual wallpaper files, reads those exported pixels, then uses them on screens. Do not supply a different preview wallpaper. If aspect ratios change, inspect center crops; do not stretch. Invoke shell/file operations under the host's permission rules. Desktop delivery is part of the user's request; confirm it only after successful export.
 
@@ -156,11 +159,29 @@ Collection IDs use Asia/Shanghai export time as YYYYMMDD-HHMMSS-mmm (millisecond
 
 ## Live Photo wallpapers (实况壁纸)
 
-The motion is generated by the user with an online image-to-video tool (可灵、即梦、通义万相 and similar) from an approved still; there is no local video model (the local Wan 2.2 5B test on 2026-10-27 deformed faces and was removed). When the user hands over a downloaded clip, inspect it first (contact sheet of frames, the face at full size), pick the segment where the requested motion is clean, then run with the video-tools Python (OpenCV and makelive): `.venv-video/bin/python scripts/live_photo.py <clip> --title <主题> [--mode pingpong|once|reverse] [--start S] [--seconds S] [--burst S] [--label-box x0,y0,x1,y1 --still <original still>]`. Settled on the user's iPhone on 2026-10-28 with a frame-number timer: the Lock Screen plays only the ~8 frames (0.27 s) before the photo's still-image time, then rests on the photo, whatever the content (a clip with only a counter moving behaved the same); sellers' Live Photos that seem to animate longer just pack a fast, complete motion into that window. Do not chase longer Lock Screen playback. The arranged segment ends on the pose to rest on: `pingpong` (default) plays it forward then back; `once` keeps it forward, for clips that end on the pose to keep (rub eyes → eyes open); `reverse` plays it backward, for motions the user generated in reverse (put the sleep mask on → shown as taking it off). Every frame is colour-matched to that cover frame on still pixels, which repairs brightness drift and flicker; the script prints drift/flicker before and after, warns above 2 / 1 levels, and saves report.json plus a sheet in `output/records/live-photo/<folder>/`. Check the warnings and the sheet before delivering. Cover and animation must have exactly one colour treatment (user, 2026-10-28: "不要有两种"): the repair is the only colour step and runs on all frames before the cover is taken from the encoded video, and the script then compares the still frame as Apple decodes it with the cover as the phone shows it (ICC applied) and refuses to deliver above 1 level per channel (`cover_vs_video` in report.json). There are no whole-clip colour/saturation options; per-image tweaks the user asks for (e.g. matching one clip's hair and clothes to another's) are done ad hoc on that image, on every frame, then re-encoded so the cover follows. The timeline is fixed: 90 frames at 30 fps with the cover at frame 46 (1.533 s); the last `--burst` seconds of the motion (auto: the tail holding 95% of the change toward the cover, capped at 4.5x; the user approved 3x for the mask push and 4.5x for rub eyes) are squeezed into frames 38–46, the rest runs before them, and the clip mirrors back after the cover. The format copies a seller's Live Photo that animates on the user's phone: 1080x1920 H.264 full range, 30 fps, no B-frames, muxed by scripts/live_photo_mux.swift (compiled on first use to .venv-video/bin/live-photo-mux) with the metadata tracks of a real iPhone Live Photo (scripts/assets/live_photo_metadata.mov); narrower frames are padded with their edge colour. Our earlier HEVC template with the still moved mid-clip was refused ("不支持此图片"). The cover is frame 46 itself: raw video RGB saved as JPEG with the Rec.709 "HDTV" ICC profile (scripts/assets/rec709_hdtv.icc), so the phone shows the photo with the video's tone curve; an sRGB cover looked darker than the playing video on the phone even when they matched on the Mac. There is no 4K upscale and no subject zoom/shift compensation any more: the motion ends exactly on the cover frame, so nothing jumps (the 2026-10-27 1.06x/1 mm compensation was answering a mismatched 4K cover and is gone). The user wants playback and cover equally bright, at the brighter look the video has on the phone. The user's Live Photos are for personal use (stated 2026-10-27), so when a clip carries a platform's visible "AI生成" label, find its box on the contact sheet and pass `--label-box` with `--still` (the still the clip was generated from): the box is filled from the aligned, colour-matched still and Poisson-blended; a ring error above 12 warns that something moves under the label. "AI生成" always stays in the cover's metadata. Never use label removal for anything uploaded or sold. Write motion prompts for the user as one complete action of about 3 s that ENDS on the pose to rest on, with the most visible change (eyes opening, a mask pushed up) in the last second. live_photo.py then makes the set's preview posters with scripts/live_preview.py (user, 2026-10-28: every Live Photo gets them; the desk preview replaces the static set's phone-specs poster): `01-实况预览.pvt` (+ `.mov`), a 1080x1440 Live Photo of a code-drawn iPhone lying tilted on a top-down oak desk, its Lock Screen (the static previews' clock/date/buttons) playing the real wallpaper; then `02-锁屏主屏对比.png`, the static phone-only Lock/Home comparison poster (render_previews.lock_home_comparison) with the Live Photo's cover. The desk poster is a fixed template in assets/live-preview/ (background with shadow, phone with a transparent screen, template.json); only the screen changes; rebuild it with `live_preview.py --build-template`. The user chose this top-down template over a parallel session's upright green-screen scene (deleted with its script and outputs on 2026-10-28). The preview's motion is the whole real-speed approach.mkv that live_photo.py saves in the records folder, played once, its last frame the preview's cover (2026-10-28: "只播放一遍", "真实一点，有点快了", "有点短"); it is for viewing in Photos, not a wallpaper. Its cover/video colour is checked like the wallpaper's. `--no-preview` skips it; `live_preview.py <folder>` redoes it. Output goes to `<destination>/<YYYY-MM-DD>/<主题>实况_<YYYYMMDD>/`. No 动画预览.mov any more (user, 2026-10-28). The user double-clicks the .pvt to import it into Photos, then sets it as a lock-screen Live Photo on the iPhone. A Live Photo set (user, 2026-10-28: "实况里要有完整的3秒钟视频源，和实况壁纸，静态壁纸" plus 上传信息) also gets, via scripts/live_set.py (run by live_photo.py when --post-intro/--post-tags are given, or standalone on an output folder): 安卓壁纸视频.mp4 (Android video wallpaper: the real-speed approach played forward then backward, about 6 s, so the loop has no jump (user, 2026-10-28), same colour, H.264 yuv420p limited range for compatibility; the user said the video is for Android), 静态壁纸_2160x4784.jpg (the cover pose upscaled with SeedVR2, HDTV ICC like the Live Photo cover) and 上传信息.txt (title 4K高清壁纸{风格特征与主体}实况 within 20 characters; device support only in the body, body listing the iPhone Live Photo + Android video + 4K still + how to set each, tags; 【网盘地址】 says not uploaded). The flow is still experimental: the user chose (2026-10-28) a local set only — never upload Live Photos to Quark Drive and never run export_collection.py for them. If Live Photos are ever published, the visible "AI生成" label must stay: rebuild from the original clip without --label-box.
+制作、修改或检查实况壁纸时，先读 [当前手机已验收制作规则](references/live-photo-workflow.md)。它包含已验证配置、每片动作/颜色检查、默认入口和交付边界。
+
+- 用户2026-11-14已在手机上确认蓝鱼动作流畅，且“色彩统一版”解决了静止切换变亮。默认使用项目内 `assets/live-photo/current-device.json`，以实际位移重排和RGB亚像素光流合成，不能再默认套旧8帧方案。
+- 固定的是当前手机的播放/封装配置；每片的动作区域、裁剪、方向和原图颜色参考仍须按内容决定。不要把蓝鱼坐标和秒数套到其他视频。
+- 色彩统一是强制交付门：实际视频容器/码流为sRGB传递函数13、BT709原色/矩阵1/1；所有静态图ICC经色块验证；配对后封面须过全局、局部、中间调明暗检查。`set.colour_checks.status`必须为`passed`；失败停止交付，不能只更新文件或仅检查整图平均值。
+- 新成品须过自动质量检查和视觉复核；基准真机验收不等于每个新视频都已真机验收。源动作不完整/不同步或补帧有伪影时报告并修正，不能仅靠帧数承诺任意素材合格。
+- 本地保留五样基础成品并打整套ZIP；未主动要求时只回复文字，不发图片/视频。已有源片优先；新生成、重复计费、上传不因“使用模板”而自动获授权。
+
+## 动态成品命名
+
+主实况包与静态壁纸一样使用导出时的Asia/Shanghai时间序列号，格式`YYYYMMDD-HHMMSS-mmm_live.pvt`，不得把“修正版”“色彩统一版”等处理过程写入成品名称。三份预览沿用固定名（`01-实况预览`、`02-锁屏预览`、`03-全屏预览`）。主实况识别、预览生成、色彩检测和网盘上传都须支持此时间名，旧名称仅用于兼容既有作品。
+
+## 动态作品的网盘目录
+
+用户授权上传时，使用与“高清壁纸”并列的“动态高清壁纸”总目录，统一入口`quark_upload.publish`。作品文件夹放整套ZIP、`预览.zip`（解压得到`预览`文件夹，内含三份动态预览PVT）和上传信息三项；`预览.zip`与上传信息在外层并列，预览不得进入整套ZIP，也不散放PVT。不创建额外编号子目录或散落的成品副本。对外永久公开分享只指向整套ZIP，上传信息保留在外层。
+
+ZIP按时间序列号命名为`YYYYMMDD-HHMMSS-mmm.zip`，根目录直接包含三件：完整的`<序列号>_live.pvt`、`原视频.mp4`、静态壁纸JPEG。不是只压PVT，也不在ZIP里再套ZIP。PVT内保留live.mov、live.jpg、metadata.plist原字节，独立视频必须是真实MP4。`live_set.archive_live_collection`逐文件核对压缩内容，上传后下载比对ZIP，核对分享范围只含该ZIP和上传信息内的链接一致。静态作品上传规则不变，未授权作品不自动上传。
+
+本地正式动态作品目录保留八项：整套ZIP、主PVT实况壁纸、静态JPEG、三份动态预览PVT、`预览.zip`、上传信息。三份预览每一帧都带店铺署名「 XING ATELIER 」（与静态首图同一署名；亮底自动用灰字），主实况、静态壁纸和原视频不加署名。预览必须是原始动态PVT，不得擅自换成JPG或MP4。网盘保留整套ZIP、`预览.zip`、上传信息三项，只分享整套ZIP（用户2026-11-14确定，以后都这样）；本地恢复动态预览不授权改动网盘。原视频及JPG预览工作源保存在项目内部，ZIP不得包含任何预览。
 
 ## Cleanup after completed delivery
 
-数据清理规则见 [README：生成数据生命周期](README.md#生成数据生命周期)。整组上传并核验成功后，统一入口只清理本套登记的工作目录、预览和记录；未完成资料保留。每套使用独立 `output/<本套目录>/`，导出时传 `--work-path` 和全部 `--preview`，不得整目录清空 output。
+数据清理规则见 [README：生成数据生命周期](README.md#生成数据生命周期)。整组上传并核验成功后，统一入口只清理本套登记的工作目录、预览和记录；未完成资料保留。每套使用独立 `output/<本套目录>/`，导出时传 `--work-path` 和全部 `--preview`，不得整目录清空 output。 多套一起交付时，将落选稿、共享源图和汇总预览登记到批次生产记录的 `work_paths`，通过 `publish_pending.py` 在全部核验成功后收尾。
 
 
 2026-10-30 首张发布图改为 `local-v13-centered-phone-xing-atelier`：手机正面竖直居中，宽610px，等比展示真实导出壁纸，搭配柔和背景和落地阴影。不叠加作品标题、编号、尺寸参数、发布日期或4K徽章；手机系统锁屏界面与壁纸自身文字保留。兼容原文件名 `04-phone-specs.png`。桌面实景作为对比候选，不自动改动已交付作品。
@@ -179,3 +200,16 @@ The motion is generated by the user with an online image-to-video tool (可灵�
 
 ## 2026-11-01 展示时间
 所有静态预览和发布效果图的锁屏时间、状态栏时间统一为05:20；沿用原设备模板，时间不能写入干净壁纸。
+
+## 上传信息前的角色识别（用户2026-11-14，静态和动态都适用）
+
+写标题、正文、标签之前先确认画面里“具体是谁”，不能只写“是什么”（例如只写“蓝色小鱼”“卡通女孩”）。
+
+1. 先看实际成品图（不是只看文件夹名或提示词），判断主体是不是已有的动漫、卡通、潮玩、表情包等角色。
+2. 是或可能是，就联网搜索确认具体角色名和出处：用外观特征、可能的名字、作品名组合搜索；至少两个互相独立的来源，且来源里的外观与成品图对得上，才算确认。只凭印象或单个来源不算。
+3. 确认后：标题里的主体、正文第一段、`--post-tags`里的角色标签都用具体角色名（可同时带出处或系列名），不再用泛称。
+4. 确认不了：不得猜名字，也不得挑一个“看着像”的写上去。先问用户；用户没空回答时用泛称交付，并在汇报里说明“角色没有确认”和已经搜过什么。
+5. 文字搜索经常认不出外观。搜不到就直接问用户，由用户告诉角色名（用户2026-11-14：“下次我和你说是什么”）；不做以图搜图，不把图片传给外部识图网站。用户给了名字后可再搜一次核对写法和出处。
+6. 确认是原创或非角色题材（风景、纯图案等）时照常写，不硬套角色名。
+
+识别结果只影响文案和标签，不改成品文件名，也不触发重新生成。

@@ -73,6 +73,10 @@ def finalize(record, verified=False, extra=(), records_root=None):
             protected.extend(Path(p).resolve() for p in pending.get('work_paths', []))
             protected.append(other.parent.resolve())
             protected.append(Path(pending['collection_folder']).resolve())
+    return remove_work(targets, roots, protected)
+
+
+def remove_work(targets, roots, protected):
     for p in targets:
         path = p.resolve()
         if any(path == keep or path.is_relative_to(keep) or keep.is_relative_to(path) for keep in protected):

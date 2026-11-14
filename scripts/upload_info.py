@@ -30,12 +30,16 @@ def clean_tags(text):
     return list(dict.fromkeys(tags))
 
 
-def wallpaper_title(title, phone_only):
+def wallpaper_title(title, phone_only, dynamic=False):
     """Format the agent-selected visual-style title; device type only affects the body."""
-    prefix = '4K高清壁纸'
+    prefix = '4K高清动态壁纸' if dynamic else '4K高清壁纸'
     theme = re.sub(r'[^A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]', '', title)
-    if theme.startswith(prefix):
-        theme = theme[len(prefix):]
+    for known in ('4K高清动态壁纸', '4K高清壁纸'):
+        if theme.startswith(known):
+            theme = theme[len(known):]
+            break
+    if dynamic:
+        theme = theme.removeprefix('动态壁纸').removeprefix('动态')
     return prefix + theme[:20-len(prefix)]
 
 

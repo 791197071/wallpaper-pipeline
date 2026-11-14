@@ -1,9 +1,13 @@
 """Preview posters for a Live Photo wallpaper (the static set's posters, adapted):
 
-  01-实况预览.pvt / .mov   a Live Photo: a phone lying on an office desk, seen from above, playing the real wallpaper
-  02-锁屏主屏对比.png       the static set's Lock Screen / Home Screen comparison poster, with the wallpaper's cover
+  01-实况预览.pvt          a Live Photo: a phone lying on an office desk, seen from above, playing the real wallpaper
+  02-锁屏预览.pvt          a Live Photo: one upright phone on the frosted wallpaper, its Lock Screen playing the same motion
+                          (user, 2026-11-14: the poster must move too; no Home Screen phone)
+  03-全屏预览.pvt          a Live Photo: the plain wallpaper filling the poster, no phone and no Lock Screen UI (user, 2026-11-14)
 
-Both are 1080x1440 like the static posters. The desk poster is a fixed template (assets/live-preview/: desk with the
+All three carry the shop signature 「 XING ATELIER 」 on every frame, like the static first poster (user, 2026-11-14);
+the wallpaper itself stays clean. All three are 1080x1440 like the static posters (user, 2026-11-14: the third must
+be the same size as the others, not a whole phone wallpaper). The desk poster is a fixed template (assets/live-preview/: desk with the
 phone's shadow, the phone body with a transparent screen, template.json with the screen geometry); only the screen
 content changes per wallpaper. The phone is drawn in code at full resolution (the static 368-px frame asset is too
 small); the Lock Screen clock, date and buttons come from render_previews.phone.
@@ -40,7 +44,9 @@ BEZEL, RIM, R_OUT = 13, 6, 78            # black glass border, metal rim, outer 
 TILT = -7                                # degrees, so the phone looks put down on the desk
 CENTER = (SIZE[0]//2, SIZE[1]//2+10)
 FONT = '/System/Library/Fonts/Supplemental/Arial.ttf'
-LIVE_NAME, COMPARE_NAME = '01-实况预览', '02-锁屏主屏对比.png'
+LIVE_NAME, UPRIGHT_NAME, FULL_NAME = '01-实况预览', '02-锁屏预览', '03-全屏预览'
+PREVIEW_NAMES = (LIVE_NAME, UPRIGHT_NAME, FULL_NAME)
+UPRIGHT_H = 1230                         # upright phone height on the poster
 
 
 def build_template():
@@ -100,7 +106,10 @@ def preview_frames(folder):
         idx = (len(src)-1) - np.round(np.arange(lp.FRAMES)[::-1]*fps/lp.FPS).astype(int)
         return src[idx.clip(min=0)]  # a clip shorter than 3 s holds its first frame at the start
     print(f'no {approach}; using the wallpaper timeline (Lock Screen burst)', file=sys.stderr)
-    f = decode(folder/'实况壁纸.pvt'/'live.mov', (lp.OUT_W, lp.OUT_H))
+    package = lp.primary_live_package(folder)
+    if package is None:
+        raise RuntimeError('找不到最终实况包')
+    f = decode(package/'live.mov', (lp.OUT_W, lp.OUT_H))
     return np.concatenate([f[:lp.STILL+1], np.repeat(f[lp.STILL:lp.STILL+1], lp.FRAMES-lp.STILL-1, 0)])
 
 
@@ -121,18 +130,58 @@ def desk_frames(frames, stamp):
     return np.stack(out)
 
 
-def make_previews(folder, timezone='Asia/Shanghai'):
-    folder = Path(folder)
-    stamp = datetime.now(ZoneInfo(timezone))
-    frames = preview_frames(folder)
+def upright_frames(frames, stamp):
+    """One upright phone (the static comparison poster's hardware) on the frosted cover; only its screen changes."""
+    from render_specs import frosted_background
+    device = lambda f: rp.specs_phone(Image.fromarray(f), FONT, stamp, 'lock')
+    first = device(frames[-1])
+    width = round(UPRIGHT_H*first.width/first.height)
+    at = ((SIZE[0]-width)//2, (SIZE[1]-UPRIGHT_H)//2)
+    base = frosted_background(Image.fromarray(frames[-1]))
+    rp.place(base, first, at, width)  # shadow and hardware once; the frames below repaint the phone in place
+    out = []
+    for f in frames:
+        poster = base.copy()
+        poster.alpha_composite(device(f).resize((width, UPRIGHT_H), Image.Resampling.LANCZOS), at)
+        out.append(np.asarray(poster.convert('RGB')))
+    return np.stack(out)
+
+
+def full_frames(frames):
+    """The plain wallpaper filling the poster: no phone, no Lock Screen UI (user, 2026-11-14). The wallpaper is taller
+    than the poster, so one crop window for the whole clip is centred on where the picture's detail is (the subject)."""
+    h, w = frames.shape[1:3]
+    crop_h = min(h, round(w*SIZE[1]/SIZE[0]))
+    crop_w = min(w, round(h*SIZE[0]/SIZE[1]))
+    grey = frames[-1].astype(np.float32).mean(axis=2)
+    def start(energy, length, total):
+        centre = (energy*np.arange(total)).sum()/energy.sum() if energy.sum() else total/2
+        return int(np.clip(round(centre-length/2), 0, total-length))
+    top = start(np.abs(np.diff(grey, axis=0)).sum(axis=1), crop_h, h-1) if crop_h < h else 0
+    left = start(np.abs(np.diff(grey, axis=1)).sum(axis=0), crop_w, w-1) if crop_w < w else 0
+    return np.stack([np.asarray(Image.fromarray(f[top:top+crop_h, left:left+crop_w]).resize(SIZE, Image.Resampling.LANCZOS))
+                     for f in frames])
+
+
+def signed(posters, y=1400):
+    """The shop signature on every frame; one ink for the whole clip (grey on a bright backdrop, like the Lock Screen clock) so it never flickers."""
+    from render_specs import add_brand_signature
+    under = posters[-1][y-24:y+24, posters.shape[2]//2-220:posters.shape[2]//2+220]
+    ink = '#85858b' if under.mean() > 200 else 'white'
+    font = rp.find_cjk_font()
+    return np.stack([np.asarray(add_brand_signature(Image.fromarray(p), font, y, ink)) for p in posters])
+
+
+def write_live(posters, folder, name):
+    """Poster frames -> <name>.pvt in folder (a Live Photo, no loose video: user, 2026-11-14), cover = last frame; returns the cover/video colour difference."""
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
-        lp.encode(desk_frames(frames, stamp), temp/'live.mov', size=SIZE)
+        lp.encode(posters, temp/'live.mov', size=SIZE)
         last = lp.FRAMES-1
         lp.write_cover(temp/'live.mov', temp/'live.jpg', last)
-        diff = lp.cover_vs_video(temp/'live.mov', temp/'live.jpg', last)
-        if max(map(abs, diff)) > lp.COVER_MATCH_LIMIT:
-            raise RuntimeError(f'preview cover and video differ by {diff} levels; not delivered')
+        metrics = lp.cover_vs_video(temp/'live.mov', temp/'live.jpg', last, details=True)
+        lp.validate_colour_match(metrics)
+        diff = metrics['mean_rgb']
         lp.run(['exiftool', '-q', '-overwrite_original', f'-ImageDescription={lp.AI_NOTE}',
                 f'-XMP-dc:Description={lp.AI_NOTE}', str(temp/'live.jpg')])
         lp.run([str(lp.MAKELIVE), '-p', '--manual', str(temp/'live.jpg'), str(temp/'live.mov')])
@@ -140,17 +189,26 @@ def make_previews(folder, timezone='Asia/Shanghai'):
                         str(temp/'live.pvt'/'live.mov')], text=True).stdout
         if 'are Live Photos' not in check:
             raise RuntimeError(f'preview pairing check failed: {check.strip()}')
-        shutil.rmtree(folder/f'{LIVE_NAME}.pvt', ignore_errors=True)
-        shutil.copytree(temp/'live.pvt', folder/f'{LIVE_NAME}.pvt')
-        shutil.copy2(temp/'live.mov', folder/f'{LIVE_NAME}.mov')
-    cover = Image.open(folder/'实况壁纸.pvt'/'live.jpg')
-    rp.lock_home_comparison(cover.convert('RGB'), FONT, stamp).convert('RGB').save(folder/COMPARE_NAME)
-    return {'live_preview': f'{LIVE_NAME}.pvt', 'comparison': COMPARE_NAME, 'preview_cover_vs_video': diff}
+        shutil.rmtree(folder/f'{name}.pvt', ignore_errors=True)
+        shutil.copytree(temp/'live.pvt', folder/f'{name}.pvt')
+    return diff
+
+
+
+def make_previews(folder, timezone='Asia/Shanghai'):
+    folder = Path(folder)
+    stamp = datetime.now(ZoneInfo(timezone))
+    frames = preview_frames(folder)
+    desk = write_live(signed(desk_frames(frames, stamp)), folder, LIVE_NAME)
+    upright = write_live(signed(upright_frames(frames, stamp)), folder, UPRIGHT_NAME)
+    full = write_live(signed(full_frames(frames)), folder, FULL_NAME)
+    return {'live_preview': f'{LIVE_NAME}.pvt', 'upright_preview': f'{UPRIGHT_NAME}.pvt', 'full_preview': f'{FULL_NAME}.pvt',
+            'preview_cover_vs_video': desk, 'upright_cover_vs_video': upright, 'full_cover_vs_video': full}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('folder', nargs='?', help='A live_photo.py output folder (holds 实况壁纸.pvt)')
+    ap.add_argument('folder', nargs='?', help='A live_photo.py output folder (holds a timestamp_live.pvt)')
     ap.add_argument('--build-template', action='store_true', help='Redraw assets/live-preview/ from the desk photo')
     ap.add_argument('--timezone', default='Asia/Shanghai')
     a = ap.parse_args()

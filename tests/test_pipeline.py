@@ -36,7 +36,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(manifest['wallpapers'][key]['file'],name)
         self.assertFalse((folder.parent.parent/'网盘交付').exists())
 
-    def run_export(self,master,destination,*args,env=None):
+    def run_export(self,master,destination,*args,env=None,include_intro=True):
         wrapper = """import sys,runpy,shutil
 from pathlib import Path
 sys.path.insert(0,str(Path(sys.argv[1]).parent))
@@ -54,7 +54,18 @@ if records.exists():
     for p in records.iterdir():
         if p.is_dir():shutil.copytree(p,records.parent/'audit'/p.name,dirs_exist_ok=True)
 """
+        if include_intro and '--post-intro' not in args:
+            args = ('--post-intro', '测试壁纸的主题介绍', *args)
         return subprocess.run([sys.executable,'-c',wrapper,str(ROOT/'scripts/export_collection.py'),'--master',str(master),'--title','流程验证','--font',FONT,'--destination',str(destination),'--records-dir',str(Path(destination).parent/'records'),*args],capture_output=True,text=True,env={**(env or os.environ),'QUARK_DRIVE_CLI':'/nonexistent/quark-drive.cjs','WALLPAPER_WORK_ROOT':str(Path(destination).parent/'work'),'PYTHONDONTWRITEBYTECODE':'1'})
+
+    def test_export_requires_nonempty_intro_before_writing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            for args in [(), ('--post-intro', '  \n  ')]:
+                result = self.run_export(base/'missing.png', base/'out', *args, include_intro=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--post-intro', result.stderr)
+                self.assertFalse((base/'out').exists())
 
     def records(self,folder):
         # <destination>/<date>/<title>_<date>/<id>_phone.jpg -> <destination>/../records/<id>/
@@ -329,7 +340,7 @@ im=Image.open(i); s=r/min(im.size); im.resize((round(im.width*s),round(im.height
             for p in [selected,other]:Image.new('RGB',(8,8)).save(p)
             cli=base/'fake.cjs';cli.write_text(FAKE_QUARK)
             env={**os.environ,'QUARK_DRIVE_CLI':str(cli),'WALLPAPER_WORK_ROOT':str(work),'PYTHONDONTWRITEBYTECODE':'1','FAKE_LOG':str(base/'calls'),'FAKE_STATE':str(base/'drive.json')}
-            result=subprocess.run([sys.executable,str(ROOT/'scripts/export_collection.py'),'--master',str(source),'--title','流程验证','--font',FONT,'--destination',str(out),'--records-dir',str(work/'records'),'--collection-type','phone-only','--phone-size','512','1024','--work-path',str(own),'--preview',str(selected)],capture_output=True,text=True,env=env)
+            result=subprocess.run([sys.executable,str(ROOT/'scripts/export_collection.py'),'--master',str(source),'--title','流程验证','--post-intro','测试壁纸的主题介绍','--font',FONT,'--destination',str(out),'--records-dir',str(work/'records'),'--collection-type','phone-only','--phone-size','512','1024','--work-path',str(own),'--preview',str(selected)],capture_output=True,text=True,env=env)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertFalse(own.exists());self.assertFalse((work/'records').exists());self.assertFalse(selected.exists())
             self.assertTrue(other.exists());self.assertTrue(pending.exists())
@@ -405,6 +416,61 @@ else if(a[0]==='download'){fs.mkdirSync('downloads',{recursive:true});const p=pr
 TOP='0/高清壁纸/湖心教堂_20261015'
 
 class QuarkUploadTests(unittest.TestCase):
+    def test_dynamic_cloud_payload_zips_previews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            package = folder/'实况壁纸_色彩统一版.pvt'; package.mkdir()
+            for name in ('live.mov', 'live.jpg', 'metadata.plist'):
+                (package/name).write_bytes(b'asset')
+            for name in ('原视频.mp4', '静态壁纸_2160x4784.jpg', '上传信息.txt', '预览.png'):
+                (folder/name).write_bytes(b'asset')
+            for name in ('01-实况预览.pvt', '02-锁屏预览.pvt', '03-全屏预览.pvt'):
+                (folder/name).mkdir()
+                (folder/name/'live.mov').write_bytes(name.encode())
+                (folder/name/'.DS_Store').write_bytes(b'finder')
+            cid, files = quark_upload.wallpapers(folder)
+            self.assertRegex(cid, r'^\d{8}-\d{6}-\d{3}$')
+            self.assertEqual({p.name for p in files}, {package.with_suffix('.zip').name})
+            # 预览不散放：三份预览打进 预览.zip，解压得到「预览」文件夹，与上传信息同层。
+            self.assertEqual([p.name for p in quark_upload.extras(folder)], ['上传信息.txt', '预览.zip'])
+            import zipfile
+            with zipfile.ZipFile(folder/'预览.zip') as zipped:
+                self.assertEqual(set(zipped.namelist()), {'预览/01-实况预览.pvt/live.mov', '预览/02-锁屏预览.pvt/live.mov', '预览/03-全屏预览.pvt/live.mov'})
+                self.assertEqual(zipped.read('预览/02-锁屏预览.pvt/live.mov'), '02-锁屏预览.pvt'.encode())
+            with zipfile.ZipFile(files[0]) as zipped:
+                self.assertFalse([n for n in zipped.namelist() if '预览' in n])
+            import live_photo
+            with patch.object(live_photo, 'verify_colour_set'), patch.object(quark_upload, 'make_dir', side_effect=lambda parent, name: parent+'/'+name) as mkdir, patch.object(quark_upload, 'names', return_value=set()), patch.object(quark_upload, 'browse', return_value=[{'filename': package.with_suffix('.zip').name, 'fid': 'whole-zip'}]), patch.object(quark_upload, 'run', return_value={'share_url': 'https://pan.quark.cn/s/live'}) as run, patch.object(quark_upload, 'verify'):
+                result = quark_upload.publish_into_upload_info(folder, '蓝鱼')
+            self.assertEqual(result[0], upload_info.CLOUD_SUCCESS)
+            self.assertEqual(mkdir.call_args_list[0].args, ('0', '动态高清壁纸'))
+            self.assertEqual(mkdir.call_count, 2)
+            self.assertEqual(result[1], '文件夹：动态高清壁纸/'+folder.resolve().name)
+            uploads = [call.args for call in run.call_args_list if call.args[0] == 'upload']
+            self.assertEqual(set(uploads[0][1:-2]), {str(p.resolve()) for p in files})
+            self.assertEqual(set(uploads[1][1:-2]), {str((folder/name).resolve()) for name in ('上传信息.txt', '预览.zip')})
+            shares = [call.args for call in run.call_args_list if call.args[0] == 'share']
+            self.assertEqual(shares[0][1], 'whole-zip')
+
+    def test_dynamic_payload_verifies_bytes_and_rejects_extra_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/'静态.jpg';file.write_bytes(b'correct')
+            listing = [{'filename': '静态.jpg', 'fid': 'image'}]
+            with patch.object(quark_upload, 'browse', return_value=listing), patch.object(quark_upload, 'run', return_value=b'correct'):
+                quark_upload.verify_live_payload('folder', [file])
+            with patch.object(quark_upload, 'browse', return_value=listing), patch.object(quark_upload, 'run', return_value=b'wrong'):
+                with self.assertRaisesRegex(RuntimeError, '网盘成品与本地不同'):
+                    quark_upload.verify_live_payload('folder', [file])
+            with patch.object(quark_upload, 'browse', return_value=listing+[{'filename': '预览.png', 'fid': 'extra'}]):
+                with self.assertRaisesRegex(RuntimeError, '多余文件'):
+                    quark_upload.verify_live_payload('folder', [file])
+
+    def test_dynamic_title_has_explicit_wallpaper_type_and_static_stays_same(self):
+        self.assertEqual(upload_info.wallpaper_title('立体蓝鱼', True, dynamic=True), '4K高清动态壁纸立体蓝鱼')
+        self.assertEqual(upload_info.wallpaper_title('立体蓝鱼', True), '4K高清壁纸立体蓝鱼')
+        self.assertEqual(upload_info.wallpaper_title('4K高清壁纸动态蓝鱼', True, dynamic=True), '4K高清动态壁纸蓝鱼')
+        self.assertLessEqual(len(upload_info.wallpaper_title('极简白色墙壁蓝色立体卡通小鱼超长标题', True, dynamic=True)), 20)
+
     def collection(self,base,devices=('phone',)):
         folder=base/'湖心教堂_20261015';folder.mkdir()
         for d in devices:(folder/f'20261015-161250-708_{d}.jpg').write_bytes(b'jpg')

@@ -112,13 +112,15 @@ class CleanupTests(unittest.TestCase):
                 self.assertTrue(record.exists())
 
 class BatchPublishTests(unittest.TestCase):
-    def run_batch(self, base, results, previous=None):
+    def run_batch(self, base, results, previous=None, work_path=None):
         import publish_pending
         import io
         from contextlib import redirect_stdout
         batch=base/'batch';batch.mkdir()
         record=batch/'production-record.json'
-        record.write_text(json.dumps({'jobs':[{'collection_id':cid,'folder':str(base/cid),'title':cid} for cid in ['one','two']]}))
+        (batch/'drafts').mkdir()
+        (batch/'drafts'/'rejected.jpg').write_bytes(b'draft')
+        record.write_text(json.dumps({'work_paths':[work_path] if work_path else [], 'jobs':[{'collection_id':cid,'folder':str(base/cid),'title':cid} for cid in ['one','two']]}))
         (batch/'verification-record.json').write_text(json.dumps({'local_complete':True}))
         (batch/'publication-record.json').write_text(json.dumps(previous or {}))
         # An unrelated file must never be swept up by batch bookkeeping cleanup.
@@ -127,16 +129,27 @@ class BatchPublishTests(unittest.TestCase):
             publish_pending.main()
         return record,upload.call_count
 
-    def test_success_removes_only_batch_metadata(self):
+    def test_success_removes_registered_drafts_and_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
-            record,calls=self.run_batch(Path(temp),[['状态：上传成功'],['状态：上传成功']])
+            record,calls=self.run_batch(Path(temp),[['状态：上传成功'],['状态：上传成功']],work_path='drafts')
             self.assertEqual(calls,2);self.assertFalse(record.exists())
             self.assertEqual([p.name for p in record.parent.iterdir()],['other-preview.jpg'])
 
     def test_interruption_preserves_batch_even_with_old_success_flags(self):
         with tempfile.TemporaryDirectory() as temp:
-            record,calls=self.run_batch(Path(temp),[['状态：上传失败（空间已达上限）']],{'one':{'published':True},'two':{'published':True}})
+            record,calls=self.run_batch(Path(temp),[['状态：上传失败（空间已达上限）']],{'one':{'published':True},'two':{'published':True}},work_path='drafts')
             self.assertEqual(calls,1);self.assertTrue(record.exists())
             self.assertTrue((record.parent/'publication-record.json').exists())
+            self.assertTrue((record.parent/'drafts'/'rejected.jpg').exists())
+
+    def test_work_outside_batch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            other = base/'other.jpg'
+            other.write_bytes(b'pending')
+            with self.assertRaises(ValueError):
+                self.run_batch(base, [['状态：上传成功']]*2, work_path='../other.jpg')
+            self.assertTrue(other.exists())
+            self.assertTrue((base/'batch'/'production-record.json').exists())
 
 if __name__=='__main__':unittest.main()

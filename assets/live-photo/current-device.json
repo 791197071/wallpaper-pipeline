@@ -1,0 +1,90 @@
+{
+  "recording": "/Users/zhuxingxing/Desktop/壁纸作品/ScreenRecording_11-14-2026 13-23-40_1.MP4",
+  "video_frame_indexes": [
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "observed_elapsed_seconds": [
+    0.0,
+    0.0647,
+    0.1327,
+    0.1985,
+    0.2637,
+    0.3671,
+    0.4644,
+    0.5615,
+    0.6997,
+    0.8379,
+    0.9962,
+    1.1996,
+    1.4626,
+    1.8448
+  ],
+  "method": "跟踪编号校准图蓝色标记的横向质心，反推当前录屏帧位随时间的变化；首个33帧时间取录屏起点，真实起播可能更早",
+  "start_boundary_uncertain": true,
+  "estimated_first_source_frame": 32.746,
+  "profile_id": "user-iphone-20261114",
+  "status": "user_verified_workflow",
+  "validated_on": "2026-11-14",
+  "validation_statement": "用户已确认动作流畅，且色彩统一版解决了动作完成后切回静态变亮的问题。",
+  "scope": "当前用户手机与已验证封装；不是所有iPhone或任意源视频的硬件通用规则。",
+  "output": {
+    "size": [
+      1080,
+      1920
+    ],
+    "fps": 30,
+    "frames": 90,
+    "still_frame": 46
+  },
+  "recalibrate_when": [
+    "更换手机或系统后播放表现改变",
+    "实况按钮不受支持或实际播放窗口改变",
+    "原配置不能复现已确认的连贯效果"
+  ],
+  "reference_recipe": {
+    "source_video": "/Users/zhuxingxing/Desktop/壁纸作品/_图生视频/2026-11-14_004246_蓝鱼竖中指_v26flash1080P_接口原片_无水印.mp4",
+    "mode": "reverse",
+    "start": 1.3,
+    "seconds": 1.7,
+    "burst_frames": 22,
+    "motion_region": [
+      40,
+      760,
+      400,
+      1510
+    ],
+    "colour_reference": "/Users/zhuxingxing/Desktop/ChatGPT 图像 2026年11月13日 23_45_34.png",
+    "source_sha256": "5106e312794e0d436c028b056d0bd3f4605491f39d65dfcf50de3433febbbf46",
+    "source_video_asset": "assets/live-photo/reference-source.mp4",
+    "colour_reference_asset": "assets/live-photo/reference-source.png",
+    "source_bytes": 2873896
+  },
+  "accepted_reference": {
+    "path": "assets/live-photo/accepted-reference.pvt",
+    "video_sha256": "f898903340d1f2c0804a244e9b3c7055ee4f3a84c9094ddfab8e845ca5b5b741",
+    "cover_sha256": "f5837beba26755bb936e2e92e562d842d2bb634c94a38f670d3b193a66241f7c"
+  },
+  "source_sampling": "按主动作区域位移重排，RGB亚像素双向DIS光流变形，保留首末姿态",
+  "empirical_boundary_note": "录屏能观察F033–F046；真正最早起播帧未完整捕获。这里固化的是已经被用户验证可用的制作配置，不宣称设备只有14帧。",
+  "colour_transition_status": "user_confirmed_no_brightness_jump",
+  "colour_verification": {
+    "status": "user_confirmed",
+    "verified_on": "2026-11-14",
+    "statement": "用户确认：嗯，这次解决了这个问题；要求作为固定流程强制色彩统一检测。",
+    "encoding": "sRGB transfer(13), BT709 primaries/matrix(1/1), sRGB ICC",
+    "checks_asset": "assets/live-photo/accepted-colour-checks.json"
+  }
+}

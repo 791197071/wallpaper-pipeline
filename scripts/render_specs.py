@@ -25,8 +25,8 @@ def render_parameter_base(wallpaper,font,stamp):
     base.alpha_composite(phone,(px,py))
     return add_brand_signature(base,font)
 
-def add_brand_signature(base,font):
-    """Approved white typed signature; no graphic logo or image generation."""
+def add_brand_signature(base,font,y=1400,fill='white'):
+    """Approved white typed signature; no graphic logo or image generation. (y, fill: the Live Photo previews place it on other canvases and bright backdrops.)"""
     from PIL import ImageFont
     im=base.convert('RGB');d=ImageDraw.Draw(im)
     candidates=['/System/Library/Fonts/Supplemental/Arial Bold.ttf','C:/Windows/Fonts/arialbd.ttf','/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',font]
@@ -37,6 +37,6 @@ def add_brand_signature(base,font):
     width=sum(d.textlength(c,font=f) for c,f in parts)+spacing*(len(parts)-1)
     x=(im.width-width)/2
     for c,f in parts:
-        d.text((round(x),1400),c,font=f,fill='white',anchor='lm')
+        d.text((round(x),y),c,font=f,fill=fill,anchor='lm')
         x+=d.textlength(c,font=f)+spacing
     return im

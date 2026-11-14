@@ -53,7 +53,7 @@ def main():
     ap.add_argument('--ai-upscale',action='store_true',help='Enlarge undersized masters with local AI super-resolution before strict export; disclosed in manifest')
     ap.add_argument('--upscaler',choices=ai_upscale.BACKENDS,default='seedvr2',help='seedvr2 (default, diffusion, best detail) or remacri (fast Real-ESRGAN fallback)')
     ap.add_argument('--no-deband',action='store_true',help='Skip flat-area debanding and dither; plain Lanczos resize')
-    ap.add_argument('--post-intro',help='Theme intro lines for the post body, one per line')
+    ap.add_argument('--post-intro',required=True,help='Theme intro lines for the post body, one per line')
     ap.add_argument('--post-use-case',help='Optional use-case line placed just above the closing line, e.g. a couple-wallpaper line')
     ap.add_argument('--preview',action='append',default=[],help='Approval preview image tracked for cleanup after verified delivery (repeatable); specify every preview revision explicitly')
     ap.add_argument('--work-path',action='append',default=[],help='Exact per-collection work file/directory under output; repeat for all revisions and temporary documents')
@@ -62,6 +62,9 @@ def main():
     ap.add_argument('--no-quark-upload',action='store_true',help='Skip uploading the <collection_id>/ folder to Quark Drive /高清壁纸 and sharing it')
     ap.add_argument('--post-tags',help='Theme hashtags, space or comma separated; base wallpaper tags are added')
     args = ap.parse_args()
+    intro = upload_info.paragraphs(args.post_intro)
+    if not intro:
+        ap.error('--post-intro must contain a theme introduction')
     if args.keep_previews:
         ap.error('--keep-previews is no longer supported: previews are removed after verified cloud delivery')
     destination=Path(args.destination).resolve()
@@ -168,7 +171,7 @@ def main():
         used=', '.join(sorted({a['model'] for a in ai_info.values()}))
         lines.append(f'本套使用了本地 AI 超分（{used}）：细节由模型推测补出，分辨率达标，但不是原生拍摄/生成的4K细节。交付前请按100%比例目视检查 qa/detail-100pct.jpg。' if ai_info else '本流程没有执行生成式超分辨率。放大版不能作为原生4K画质通过验收。')
         (records_dir/'quality-report.md').write_text('\n'.join(lines),encoding='utf-8')
-        (folder/upload_info.FILENAME).write_text(upload_info.build(args.title,upload_info.paragraphs(args.post_intro),[args.post_tags or ''],records,bool(ai_info),upload_info.split_lines(args.post_use_case)),encoding='utf-8')
+        (folder/upload_info.FILENAME).write_text(upload_info.build(args.title,intro,[args.post_tags or ''],records,bool(ai_info),upload_info.split_lines(args.post_use_case)),encoding='utf-8')
         for r in records.values():
             with Image.open(folder/r['file']) as check:
                 check.load()
