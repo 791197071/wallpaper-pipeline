@@ -1,6 +1,6 @@
-"""The rest of a Live Photo set, next to YYYYMMDD-HHMMSS-mmm_live.pvt and the two preview Live Photos (user, 2026-11-14: the folder holds
-exactly the original video, the two previews, the real Live Photo wallpaper and one upscaled still; local only, no Quark
-upload while the Live Photo flow is experimental):
+"""The rest of a Live Photo set, next to YYYYMMDD-HHMMSS-mmm_live.pvt and the three preview Live Photos. The finished
+local folder (user, 2026-11-14) holds eight things: the set ZIP, the Live Photo wallpaper, the still, the three previews,
+预览.zip and 上传信息.txt; finish_local moves 原视频.mp4 out to the records once it is inside the set ZIP. Made here:
 
   原视频.mp4               the whole input clip at real speed, including optional reference-colour correction, playing in the order the wallpaper plays
                             (a clip generated backwards for --mode reverse is turned around); the only video in the set,
@@ -8,7 +8,7 @@ upload while the Live Photo flow is experimental):
   静态壁纸_2160x4784.jpg    the cover pose (last frame of the motion) upscaled with SeedVR2 to the phone size, with the
                             same sRGB ICC profile as the Live Photo cover, as the explicit colour baseline; phone transition still needs validation
   上传信息.txt              only with --post-intro: title / body / tags in the static sets' template, written for a
-                            Live Photo set; the 【网盘地址】 says it was not uploaded
+                            Live Photo set; the 【网盘地址】 says 未上传 until quark_upload.publish fills it in
 
 live_photo.py makes the video and the still for every wallpaper, and 上传信息 when given --post-intro. For an existing folder:
     .venv-video/bin/python scripts/live_set.py <壁纸作品/日期/主题实况_日期> --title 主题 --post-intro '...' --post-tags '...'
@@ -33,7 +33,7 @@ STILL_PAD = 32             # mirrored margin (source pixels) around the frame wh
 VIDEO_NAME = '原视频.mp4'
 STILL_NAME = f'静态壁纸_{STILL_SIZE[0]}x{STILL_SIZE[1]}.jpg'
 PREVIEW_DIR = '预览'  # 预览.zip 及其解压出的文件夹名
-NOT_UPLOADED = ['状态：未上传（实况流程试验阶段，只做本地套图）']
+NOT_UPLOADED = ['状态：未上传']
 SET_TAGS = ['实况壁纸', '动态壁纸', '锁屏壁纸', '手机壁纸', '4K壁纸']
 
 
@@ -57,8 +57,8 @@ def write_original(video, mode, path):
 
 
 def made_video(folder):
-    """(width, height, seconds) of the folder's 原视频.mp4."""
-    path = Path(folder)/VIDEO_NAME
+    """(width, height, seconds) of the set's 原视频.mp4."""
+    path = lp.original_video(folder, VIDEO_NAME)
     if not path.is_file():
         raise RuntimeError(f'{path} missing: rerun live_photo.py for this clip')
     w, h, _, seconds = lp.probe(str(path), include_duration=True)
@@ -117,8 +117,7 @@ def archive_live_collection(folder):
     if set(entries) != required or any(not p.is_file() or p.is_symlink() for p in entries.values()):
         raise ValueError('实况包必须完整包含live.mov、live.jpg、metadata.plist三件')
     paths = {package.name+'/'+name: path for name, path in entries.items()}
-    for name in (VIDEO_NAME, STILL_NAME):
-        path = folder/name
+    for name, path in ((VIDEO_NAME, lp.original_video(folder, VIDEO_NAME)), (STILL_NAME, folder/STILL_NAME)):
         if not path.is_file() or path.is_symlink():
             raise ValueError(f'整套压缩包缺少{name}')
         paths[name] = path
@@ -155,6 +154,24 @@ def write_archive(archive, paths):
                 raise RuntimeError(f'{archive.name}逐文件核对失败，未交付')
             shutil.copy2(candidate, archive)
     return archive
+
+
+def finish_local(folder):
+    """本地收尾：整套ZIP和预览.zip就位并核对后，把散放的原视频.mp4移到项目记录的工作源文件（它已在整套ZIP里）。可重复运行。"""
+    folder = Path(folder)
+    archive = archive_live_collection(folder)
+    previews = archive_previews(folder)
+    loose = folder/VIDEO_NAME
+    if loose.is_file():
+        kept = lp.RECORDS/folder.name/lp.WORK_SOURCE/VIDEO_NAME
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(loose, kept)
+        if kept.read_bytes() != loose.read_bytes():
+            raise RuntimeError('原视频工作源副本与原件不一致，未收尾')
+        loose.unlink()
+        archive_live_collection(folder)  # 从工作源再核对一遍整套ZIP
+    return {'status': 'clean', 'archive': archive.name, 'previews_archive': previews.name if previews else None,
+            'files': sorted(p.name for p in folder.iterdir() if p.name != '.DS_Store')}
 
 
 def make_assets(folder, video, mode):

@@ -285,6 +285,35 @@ class VerifiedWorkflowTests(unittest.TestCase):
         self.assertGreater(rows[0], 200); self.assertLess(rows[-1], v.SIZE[1]-200)   # 主体完整留在画面里
         self.assertTrue((out[0, 0, 0] == 250).all())   # 没有手机、圆角或界面，四角就是壁纸
 
+    def test_finish_local_moves_original_video_out_and_reupload_still_works(self):
+        import zipfile
+        import live_photo as lp
+        import live_set as ls
+        import quark_upload as quark
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as records, patch.object(lp, 'RECORDS', Path(records)):
+            folder = Path(tmp)/'主题实况_20261114';folder.mkdir()
+            for pvt in ('20261114-160000-123_live.pvt', '01-实况预览.pvt', '02-锁屏预览.pvt', '03-全屏预览.pvt'):
+                (folder/pvt).mkdir()
+                for name in ('live.mov', 'live.jpg', 'metadata.plist'):
+                    (folder/pvt/name).write_bytes((pvt+name).encode())
+            (folder/ls.VIDEO_NAME).write_bytes(b'mp4')
+            (folder/ls.STILL_NAME).write_bytes(b'static')
+            (folder/'上传信息.txt').write_text('文案', encoding='utf-8')
+            report = ls.finish_local(folder)
+            # 本地八项；原视频只留在整套ZIP和工作源里。
+            self.assertEqual(set(report['files']), {'20261114-160000-123.zip', '20261114-160000-123_live.pvt', ls.STILL_NAME,
+                                                    '01-实况预览.pvt', '02-锁屏预览.pvt', '03-全屏预览.pvt', '预览.zip', '上传信息.txt'})
+            self.assertEqual((Path(records)/folder.name/lp.WORK_SOURCE/ls.VIDEO_NAME).read_bytes(), b'mp4')
+            with zipfile.ZipFile(folder/'20261114-160000-123.zip') as zipped:
+                self.assertEqual(zipped.read(ls.VIDEO_NAME), b'mp4')
+            before = (folder/'20261114-160000-123.zip').read_bytes()
+            self.assertEqual(ls.finish_local(folder)['files'], report['files'])   # 可重复运行
+            _, files = quark.wallpapers(folder)                                    # 收尾后补传仍能找到整套ZIP
+            self.assertEqual(files[0].read_bytes(), before)
+            (Path(records)/folder.name/lp.WORK_SOURCE/ls.VIDEO_NAME).unlink()
+            with self.assertRaisesRegex(ValueError, '缺少原视频'):
+                ls.archive_live_collection(folder)
+
     def test_timestamp_package_identification_excludes_previews(self):
         import live_photo as lp
         import quark_upload as quark

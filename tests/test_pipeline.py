@@ -440,7 +440,7 @@ class QuarkUploadTests(unittest.TestCase):
             with zipfile.ZipFile(files[0]) as zipped:
                 self.assertFalse([n for n in zipped.namelist() if '预览' in n])
             import live_photo
-            with patch.object(live_photo, 'verify_colour_set'), patch.object(quark_upload, 'make_dir', side_effect=lambda parent, name: parent+'/'+name) as mkdir, patch.object(quark_upload, 'names', return_value=set()), patch.object(quark_upload, 'browse', return_value=[{'filename': package.with_suffix('.zip').name, 'fid': 'whole-zip'}]), patch.object(quark_upload, 'run', return_value={'share_url': 'https://pan.quark.cn/s/live'}) as run, patch.object(quark_upload, 'verify'):
+            with patch.object(live_photo, 'verify_colour_set'), patch.object(quark_upload, 'make_dir', side_effect=lambda parent, name: parent+'/'+name) as mkdir, patch.object(quark_upload, 'names', return_value=set()), patch.object(quark_upload, 'retire_changed', return_value=[]), patch.object(quark_upload, 'browse', return_value=[{'filename': package.with_suffix('.zip').name, 'fid': 'whole-zip'}]), patch.object(quark_upload, 'run', return_value={'share_url': 'https://pan.quark.cn/s/live'}) as run, patch.object(quark_upload, 'verify'):
                 result = quark_upload.publish_into_upload_info(folder, '蓝鱼')
             self.assertEqual(result[0], upload_info.CLOUD_SUCCESS)
             self.assertEqual(mkdir.call_args_list[0].args, ('0', '动态高清壁纸'))
@@ -451,6 +451,36 @@ class QuarkUploadTests(unittest.TestCase):
             self.assertEqual(set(uploads[1][1:-2]), {str((folder/name).resolve()) for name in ('上传信息.txt', '预览.zip')})
             shares = [call.args for call in run.call_args_list if call.args[0] == 'share']
             self.assertEqual(shares[0][1], 'whole-zip')
+
+    def test_changed_cloud_file_is_retired_not_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            same = Path(tmp)/'上传信息.txt';same.write_bytes(b'same')
+            changed = Path(tmp)/'预览.zip';changed.write_bytes(b'new previews')
+            sized = Path(tmp)/'整套.zip';sized.write_bytes(b'NEW!')
+            absent = Path(tmp)/'新文件.zip';absent.write_bytes(b'x')
+            listing = [{'filename': '上传信息.txt', 'fid': 'info', 'size': 4}, {'filename': '预览.zip', 'fid': 'old-previews', 'size': 3},
+                       {'filename': '整套.zip', 'fid': 'old-set', 'size': 4}]
+            calls = []
+            def run(*args, **kw):
+                calls.append(args)
+                return {'info': b'same', 'old-set': b'old!'}.get(args[2]) if args[0] == 'download' else {}
+            quark_upload.NOTICE_TEXTS.clear()
+            with patch.object(quark_upload, 'browse', return_value=listing), patch.object(quark_upload, 'run', side_effect=run), patch.object(quark_upload, 'make_dir', side_effect=lambda parent, name: parent+'/'+name):
+                self.assertEqual(quark_upload.retire_changed('top', [same, changed, sized, absent], '作品'), ['预览.zip', '整套.zip'])
+            moves = [c for c in calls if c[0] == 'move']
+            self.assertEqual(len(moves), 1)
+            self.assertEqual(moves[0][1:3], ('old-previews', 'old-set'))       # 大小不同或内容不同的才换下
+            self.assertTrue(moves[0][-1].startswith('0/待删除/作品-'))
+            self.assertIn('需要手动删除', quark_upload.NOTICE_TEXTS[-1])
+            quark_upload.NOTICE_TEXTS.clear()
+
+    def test_reupload_keeps_existing_share_intro_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.collection(Path(tmp))
+            upload_info.set_cloud_address(folder/upload_info.FILENAME, [upload_info.CLOUD_SUCCESS, '文件夹：x', '认真起的名字｜4K高清壁纸（手机）：https://pan.quark.cn/s/abc'])
+            with patch.object(quark_upload, 'child_dir', return_value='root'), patch.object(quark_upload, 'make_dir', side_effect=lambda parent, name: parent+'/'+name), patch.object(quark_upload, 'names', return_value={'20261015-161250-708', '20261015-161250-708_phone.jpg', '04-phone-specs.png', '05-phone-preview.png', '上传信息.txt'}), patch.object(quark_upload, 'run', return_value={}), patch.object(quark_upload, 'verify'):
+                lines = quark_upload.publish_into_upload_info(folder, '文件夹推出来的名字')
+            self.assertEqual(lines[2], '认真起的名字｜4K高清壁纸（手机）：https://pan.quark.cn/s/abc')
 
     def test_dynamic_payload_verifies_bytes_and_rejects_extra_preview(self):
         with tempfile.TemporaryDirectory() as tmp:

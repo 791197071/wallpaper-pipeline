@@ -38,6 +38,7 @@ RGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
 FPS, FRAMES, STILL, LOCK_FRAMES = 30, 90, 46, 8
 OUT_W, OUT_H = 1080, 1920
 RECORDS = ROOT/'output'/'records'/'live-photo'
+WORK_SOURCE = '工作源文件'  # in the records folder: 原视频.mp4 after the local folder is tidied
 APPROACH = 'approach.mkv'  # in the records folder: the motion at real speed, read by live_preview.py
 # 8位静止像素的质量阈值；不等同于手机切回静态时已无亮度变化。
 DRIFT_LIMIT, FLICKER_LIMIT = 2.0, 1.0
@@ -590,6 +591,13 @@ def validate_colour_match(metrics):
 
 
 
+def original_video(folder, video_name):
+    """原视频.mp4：收尾前在作品文件夹里，收尾后只在整套ZIP和项目记录的工作源文件里。"""
+    folder = Path(folder)
+    local = folder/video_name
+    return local if local.is_file() else RECORDS/folder.name/WORK_SOURCE/video_name
+
+
 def primary_live_package(folder):
     """识别时间序列号成品，兼容历史名称，排除展示预览。"""
     packages = [p for p in Path(folder).glob('*.pvt') if p.is_dir() and
@@ -606,7 +614,7 @@ def verify_colour_set(folder, still_name, video_name):
     primary = primary_live_package(folder)
     if primary is None:
         raise RuntimeError('色彩统一检测缺少主实况')
-    videos = [folder/video_name, *(p/'live.mov' for p in packages)]
+    videos = [original_video(folder, video_name), *(p/'live.mov' for p in packages)]
     images = [folder/still_name, *(p/'live.jpg' for p in packages)]
     result = {'status': 'passed', 'encoding': 'sRGB', 'videos': {}, 'images': {}, 'cover_matches': {}}
     for path in videos:
@@ -618,7 +626,7 @@ def verify_colour_set(folder, still_name, video_name):
         if (not headers or any('bt709/bt709/iec61966-2-1' not in h for h in headers)
                 or tags != {'colour_primaries': {1}, 'transfer_characteristics': {13}, 'matrix_coefficients': {1}}):
             raise RuntimeError(f'色彩统一检测失败：{path.name}容器/码流不是统一sRGB色彩标记')
-        result['videos'][str(path.relative_to(folder))] = 'primaries=1, transfer=13, matrix=1'
+        result['videos'][str(path.relative_to(folder)) if path.is_relative_to(folder) else path.name] = 'primaries=1, transfer=13, matrix=1'
     # 用灰阶和彩色立方体核对ICC实际效果，不只相信配置的名字。
     cube = np.array(np.meshgrid(*([np.array([0, 32, 64, 96, 128, 160, 192, 224, 255], np.uint8)]*3)),
                     np.uint8).reshape(3, -1).T.reshape(27, 27, 3)
@@ -816,13 +824,15 @@ def main():
     records.mkdir(parents=True, exist_ok=True)
     qa_sheet(source, timeline[:STILL+1], records/'qa-before-after.jpg')
     save_approach(approach, fps, records/APPROACH)  # real-speed motion for scripts/live_preview.py
-    if not a.no_preview:  # the set's posters: two Live Photos - 01 phone on a desk (replaces the static specs poster), 02 upright phone
+    if not a.no_preview:  # the set's three signed preview Live Photos (scripts/live_preview.py)
         from live_preview import make_previews
         report['previews'] = make_previews(folder, a.timezone)
     from live_set import make_assets, make_set  # the set's only video (原视频.mp4) and the upscaled still
     report['set'] = make_assets(folder, a.video, a.mode)
     if a.post_intro:
         report['set'].update(make_set(folder, a.title, a.post_intro, a.post_tags or ''))
+    from live_set import finish_local  # 预览.zip, then 原视频.mp4 leaves the folder (it stays in the set ZIP and the records)
+    report['local_delivery'] = finish_local(folder)
     (records/'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f"checks before {before} after {after}" + (f"; WARN {'; '.join(warnings)}" if warnings else ''), file=sys.stderr)
     # Keep recovery data until the separate cloud-delivery step succeeds.

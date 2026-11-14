@@ -27,6 +27,7 @@ import upload_info
 CLI = Path(os.environ.get('QUARK_DRIVE_CLI', Path.home()/'.claude'/'skills'/'quarkclouddrive'/'scripts'/'quark-drive.cjs'))
 TARGET = '高清壁纸'
 DYNAMIC_TARGET = '动态高清壁纸'
+RETIRED = '待删除'  # 网盘根目录：被换下的旧文件，等用户手动删（工具不能删除或覆盖）
 NOTICE_TEXTS = []
 WALLPAPER = re.compile(r'(\d{8}-\d{6}-\d{3})_(pc|phone|ipad)\.jpg')
 # 1 = public link, 2 = private link with an extraction code; --expired-type 1 = never expires.
@@ -145,6 +146,25 @@ def names(fid):
     return {f['filename'] for f in browse(fid)}
 
 
+def retire_changed(top, paths, label):
+    """夸克不能覆盖同名文件：网盘里与本地内容不同的旧文件移到根目录「待删除/<作品>-<时间>」，返回被换下的文件名。"""
+    cloud = {row['filename']: row for row in browse(top)}
+    stale = []
+    for path in paths:
+        row = cloud.get(path.name)
+        if not row or not path.is_file():
+            continue
+        if row.get('size') == path.stat().st_size and run('download', '--fid', row['fid'], '--overwrite', download=True) == path.read_bytes():
+            continue
+        stale.append(row)
+    if stale:
+        stamp = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d-%H%M%S')
+        run('move', *(row['fid'] for row in stale), '--target-fid', make_dir(make_dir('0', RETIRED), f'{label}-{stamp}'))
+        names_text = '、'.join(row['filename'] for row in stale)
+        NOTICE_TEXTS.append(f'网盘里旧的 {names_text} 已移到「{RETIRED}/{label}-{stamp}」，需要手动删除')
+    return [row['filename'] for row in stale]
+
+
 def verify(collection, top, cid, url):
     """核对网盘成品及分享范围：静态编号目录，动态作品目录。"""
     cloud = {f['filename']: f for f in browse(top)}
@@ -217,9 +237,10 @@ def publish_into_upload_info(collection, title):
             verify_colour_set(collection, STILL_NAME, VIDEO_NAME)
         root = make_dir('0', target) if target == DYNAMIC_TARGET else child_dir('0', target)
         top = make_dir(root, collection.name)
-        top_names = names(top)
         # 静态作品缺少编号目录时重建分享；动态作品直接分享作品这一层。
         dynamic = live_package(collection) is not None
+        replaced = retire_changed(top, files, collection.name) if dynamic else []
+        top_names = names(top)
         fresh = False if dynamic else cid not in top_names
         fid = top if dynamic else make_dir(top, cid)
         have = top_names if dynamic else set() if fresh else names(fid)
@@ -229,7 +250,7 @@ def publish_into_upload_info(collection, title):
         share_fid = (next(r['fid'] for r in browse(top) if r['filename'] == files[0].name)
                      if dynamic else fid)
         url = None
-        if not fresh and not url and info.is_file():
+        if not fresh and not replaced and info.is_file():  # 换过整套ZIP时旧链接指向旧文件，重新分享
             urls = re.findall(r'https://pan\.quark\.cn/s/[A-Za-z0-9]+', info.read_text(encoding='utf-8'))
             url = urls[-1] if urls else None
             if dynamic and url:
@@ -248,11 +269,16 @@ def publish_into_upload_info(collection, title):
         upload_info.set_cloud_address(info, lines)
         return lines
     cloud_path = f'{target}/{collection.name}' + ('' if dynamic else f'/{cid}')
-    lines = [upload_info.CLOUD_SUCCESS, f'文件夹：{cloud_path}', f'{intro(title, files)}：{url}']
+    # 补传时标题只能从文件夹名推出来；上传信息里已有同一链接的介绍行就原样保留，不用文件夹名覆盖。
+    kept = re.search(r'^.+：'+re.escape(url)+r'$', info.read_text(encoding='utf-8'), re.M) if info.is_file() else None
+    lines = [upload_info.CLOUD_SUCCESS, f'文件夹：{cloud_path}', kept.group(0) if kept else f'{intro(title, files)}：{url}']
     # Written before uploading so the copy on Quark Drive carries the link too.
     upload_info.set_cloud_address(info, lines)
     try:
-        missing = [p for p in extras(collection) if p.name not in top_names]
+        outer = extras(collection)
+        if dynamic and retire_changed(top, outer, collection.name):
+            top_names = names(top)
+        missing = [p for p in outer if p.name not in top_names]
         if missing:
             run('upload', *map(str, missing), '--parent-fid', top)
     except Exception as error:
