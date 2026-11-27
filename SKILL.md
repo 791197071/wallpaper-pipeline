@@ -114,7 +114,7 @@ Every full set gets 上传信息.txt, written by scripts/upload_info.py from the
 - --post-intro: required theme introduction, about 80–120 Chinese characters in two paragraphs separated by an empty line. First: what is in the picture, concrete visible details with 1–2 emoji (e.g. 噜噜头顶小橘子🍊，噜妹戴着红蝴蝶结🎀 / 两只小胖崽脸贴脸、手牵手，在花丛里甜蜜依偎～). Second: palette and mood, plus how it sits on screen (clock space on the lock screen, icons not covering the subject) only if true for this crop.
 - --post-use-case (optional): one use-case line that the exporter places right above the closing line, e.g. 和对象一人设一张，就是情侣壁纸啦🫶 for a couple theme.
 - --post-tags: 4–6 theme tags (style, color, mood, subject or character name); the exporter appends #手机壁纸 #4K壁纸 for phone-only, and adds #电脑壁纸 #平板壁纸 only for all-devices.
-- Before writing --title / --post-intro / --post-tags, follow「上传信息前的角色识别」below: identify the specific character with a web search; never guess.
+- Before writing --title / --post-intro / --post-tags, follow「上传信息前不识别角色」below: do not identify characters or write character names.
 - Never write 原生4K, 无损, 免费下载 or 评论区领原图 unless the user asked for that distribution; never describe things not in the picture. Write Simplified Chinese.
 
 ## Execute
@@ -177,7 +177,7 @@ Collection IDs use Asia/Shanghai export time as YYYYMMDD-HHMMSS-mmm (millisecond
 
 ZIP按时间序列号命名为`YYYYMMDD-HHMMSS-mmm.zip`，根目录直接包含三件：完整的`<序列号>_live.pvt`、`原视频.mp4`、静态壁纸JPEG。不是只压PVT，也不在ZIP里再套ZIP。PVT内保留live.mov、live.jpg、metadata.plist原字节，独立视频必须是真实MP4。`live_set.archive_live_collection`逐文件核对压缩内容，上传后下载比对ZIP，核对分享范围只含该ZIP和上传信息内的链接一致。静态作品上传规则不变，未授权作品不自动上传。
 
-本地正式动态作品目录保留八项：整套ZIP、主PVT实况壁纸、静态JPEG、三份动态预览PVT、`预览.zip`、上传信息。三份预览每一帧都带店铺署名「 XING ATELIER 」（与静态首图同一署名；亮底自动用灰字），主实况、静态壁纸和原视频不加署名。预览必须是原始动态PVT，不得擅自换成JPG或MP4。网盘保留整套ZIP、`预览.zip`、上传信息三项，只分享整套ZIP（用户2026-11-14确定，以后都这样）；本地恢复动态预览不授权改动网盘。原视频及JPG预览工作源保存在项目内部，ZIP不得包含任何预览。
+本地正式动态作品目录保留九项：整套ZIP、主PVT实况壁纸、静态JPEG、三份动态预览PVT、`预览.zip`、上传信息、`生产视频.mp4`。三份预览每一帧都带店铺署名「 XING ATELIER 」（与静态首图同一署名；亮底自动用灰字），主实况、静态壁纸和原视频不加署名。预览必须是原始动态PVT，不得擅自换成JPG或MP4。网盘保留整套ZIP、`预览.zip`、上传信息三项，只分享整套ZIP（用户2026-11-14确定，以后都这样）；本地恢复动态预览不授权改动网盘。原视频及JPG预览工作源保存在项目内部，ZIP不得包含任何预览。
 
 ## Cleanup after completed delivery
 
@@ -205,15 +205,15 @@ ZIP按时间序列号命名为`YYYYMMDD-HHMMSS-mmm.zip`，根目录直接包含�
 
 用户给的视频不是MP4（如MOV、MKV、WebM、GIF）时，保存文件那一步就转成MP4再存，之后流程只用这份MP4（用户2026-11-14）。编码本身是H.264/HEVC的只换封装不重新压缩：`ffmpeg -i 输入 -c copy -an -movflags +faststart 输出.mp4`；其他编码转H.264：`ffmpeg -i 输入 -an -c:v libx264 -profile:v high -pix_fmt yuv420p -crf 14 -preset slow -movflags +faststart 输出.mp4`。转完核对时长、帧数、分辨率与原件一致；原件不删，由用户决定。
 
-## 上传信息前的角色识别（用户2026-11-14，静态和动态都适用）
+## 上传信息前不识别角色（用户2026-11-25，静态和动态都适用；取代 11-14 的识别规则）
 
-写标题、正文、标签之前先确认画面里“具体是谁”，不能只写“是什么”（例如只写“蓝色小鱼”“卡通女孩”）。
+- 不主动识别画面里是哪部动漫、哪个角色，不联网搜索确认，不以图搜图。
+- 标题、正文、标签不写角色名和作品名，只描述画面看得到的东西（颜色、动作、氛围、风格）。
+- 用户自己主动告诉角色名并要求写进去时，才按用户给的写。
 
-1. 先看实际成品图（不是只看文件夹名或提示词），判断主体是不是已有的动漫、卡通、潮玩、表情包等角色。
-2. 是或可能是，就联网搜索确认具体角色名和出处：用外观特征、可能的名字、作品名组合搜索；至少两个互相独立的来源，且来源里的外观与成品图对得上，才算确认。只凭印象或单个来源不算。
-3. 确认后：标题里的主体、正文第一段、`--post-tags`里的角色标签都用具体角色名（可同时带出处或系列名），不再用泛称。
-4. 确认不了：不得猜名字，也不得挑一个“看着像”的写上去。先问用户；用户没空回答时用泛称交付，并在汇报里说明“角色没有确认”和已经搜过什么。
-5. 文字搜索经常认不出外观。搜不到就直接问用户，由用户告诉角色名（用户2026-11-14：“下次我和你说是什么”）；不做以图搜图，不把图片传给外部识图网站。用户给了名字后可再搜一次核对写法和出处。
-6. 确认是原创或非角色题材（风景、纯图案等）时照常写，不硬套角色名。
+## 本地生产视频（用户2026-11-14）
 
-识别结果只影响文案和标签，不改成品文件名，也不触发重新生成。
+动态作品本地成品文件夹必须另保留 `生产视频.mp4`：将 `原视频.mp4` 按原速、原顺序连续播放两遍，3秒原片得到6秒；其他时长原片同样取双倍，不拉慢、不补帧。生产视频必须为3:4竖版、方形像素：围绕主体用整段固定窗口裁切填满，保留主体动作，不补黑边、不拉伸；编码为H.264 MP4，保持原帧率与统一sRGB色彩。导出收尾及发布/补传入口自动生成，并检查双倍时长、3:4尺寸、帧率和可解码性。它仅供本地生产使用，不进入整套ZIP或预览ZIP，不上传网盘，不加入对外文案。整套ZIP里的 `原视频.mp4` 仍是单遍原版。上述本地九项是在原八项基础上增加生产视频。
+
+
+动态壁纸上传信息（用户2026-11-14）：`上传信息.txt`不得显示视频和图片的具体像素尺寸（例如978×2120、2160×4784）。保留动态壁纸类型、MP4格式、时长及4K等已有说明；实际尺寸仅用于内部制作和检测记录。静态壁纸模板不变。

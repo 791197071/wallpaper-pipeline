@@ -428,6 +428,9 @@ class QuarkUploadTests(unittest.TestCase):
                 (folder/name).mkdir()
                 (folder/name/'live.mov').write_bytes(name.encode())
                 (folder/name/'.DS_Store').write_bytes(b'finder')
+            import live_photo
+            live_photo.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=size=64x96:rate=10:duration=0.3',
+                            '-c:v', 'libx264', str(folder/'原视频.mp4')])
             cid, files = quark_upload.wallpapers(folder)
             self.assertRegex(cid, r'^\d{8}-\d{6}-\d{3}$')
             self.assertEqual({p.name for p in files}, {package.with_suffix('.zip').name})
@@ -438,8 +441,7 @@ class QuarkUploadTests(unittest.TestCase):
                 self.assertEqual(set(zipped.namelist()), {'预览/01-实况预览.pvt/live.mov', '预览/02-锁屏预览.pvt/live.mov', '预览/03-全屏预览.pvt/live.mov'})
                 self.assertEqual(zipped.read('预览/02-锁屏预览.pvt/live.mov'), '02-锁屏预览.pvt'.encode())
             with zipfile.ZipFile(files[0]) as zipped:
-                self.assertFalse([n for n in zipped.namelist() if '预览' in n])
-            import live_photo
+                self.assertFalse([n for n in zipped.namelist() if '预览' in n or '生产视频' in n])
             with patch.object(live_photo, 'verify_colour_set'), patch.object(quark_upload, 'make_dir', side_effect=lambda parent, name: parent+'/'+name) as mkdir, patch.object(quark_upload, 'names', return_value=set()), patch.object(quark_upload, 'retire_changed', return_value=[]), patch.object(quark_upload, 'browse', return_value=[{'filename': package.with_suffix('.zip').name, 'fid': 'whole-zip'}]), patch.object(quark_upload, 'run', return_value={'share_url': 'https://pan.quark.cn/s/live'}) as run, patch.object(quark_upload, 'verify'):
                 result = quark_upload.publish_into_upload_info(folder, '蓝鱼')
             self.assertEqual(result[0], upload_info.CLOUD_SUCCESS)

@@ -37,6 +37,10 @@ RGB_ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
 # 封装为90帧/30fps，封面46；LOCK_FRAMES=8只供历史legacy对照，当前配置单独保存。
 FPS, FRAMES, STILL, LOCK_FRAMES = 30, 90, 46, 8
 OUT_W, OUT_H = 1080, 1920
+# 封面与视频同为9:16、尺寸翻倍：手机静止时显示的是封面，1080×1920的视频帧被放大到屏幕会发糊（2026-11-16 小新云朵/气球）。
+COVER_W, COVER_H = 2160, 3840
+EDGE_SKIP, EDGE_BAND = 4, 32  # 补边取色：跳过最外几列（生成视频边缘常有亮边），取向内一条带的均值
+TAIL_DETAIL_FRAMES = 13  # 封面前13帧（=锁屏窗口33~46）：细节低于开头时锐化到开头水平，动画收尾不发软
 RECORDS = ROOT/'output'/'records'/'live-photo'
 WORK_SOURCE = '工作源文件'  # in the records folder: 原视频.mp4 after the local folder is tidied
 APPROACH = 'approach.mkv'  # in the records folder: the motion at real speed, read by live_preview.py
@@ -45,8 +49,11 @@ DRIFT_LIMIT, FLICKER_LIMIT = 2.0, 1.0
 FLOW_SMOOTH = 4.0  # px; Gaussian sigma on the optical flow used to move the label fill
 LABEL_ERROR_LIMIT = 12.0  # the rub-eye clip's patch ring error was 5–7 with nothing moving under the label
 COVER_MATCH_LIMIT = 1.0  # levels per channel between the cover and the still frame, both as Apple renders them
+JUDDER_LIMIT = 0.3  # 固定相位帧比平滑速度平均快出这个比例就算周期跳步（小新/金币原片约0.5，去跳步后约0.16）
 BURST_SHARE = 0.95  # auto --burst: the tail of the motion that holds this share of the change toward the cover
 WINDOW_SHARE_MIN = 0.8  # below this the Lock Screen window misses most of the motion (0.39 on the motionless 2026-11-14 clip)
+MOTION_BLUR = 0  # --motion-blur N：锁屏窗口帧加动态模糊（子采样数），默认关闭
+SHARP_RESAMPLE = False  # --sharp-resample：插帧用三次插值，且大部分帧只用一侧原图变形，减少细密纹理（气球）被两图平均糊掉
 MAX_SPEEDUP = 4.5  # fastest the user approved on the phone (rub eyes; the mask push looked good at 3x)
 AI_NOTE = 'AI生成'      # kept in the files' metadata whether or not a visible label was removed
 
@@ -101,18 +108,25 @@ def linfit(x, y):
     return a, float(y.mean()-a*x.mean())
 
 
-def colour_fits(frames, ref):
-    """Per-frame, per-channel gain/offset mapping each frame onto ref, fitted on pixels that do not move."""
+def colour_fits(frames, ref, still=None):
+    """Per-frame, per-channel gain/offset mapping each frame onto ref, fitted on pixels that do not move.
+    still: 可选的整段静止像素遮罩（still_mask 的结果）；主体移动占画面大半时，逐帧残差筛选会把运动像素当成背景，
+    拟合出 0.5~0.6 的增益把前段对比度压扁（2026-11-16 小新爱心气球），此时只在整段都不动的像素上拟合。"""
     step = max(1, min(ref.shape[:2])//270)  # fit on a ~270px-short-side grid; enough samples, fast
     r = ref[::step, ::step].reshape(-1, 3).astype(np.float32)
+    base = np.ones(len(r), bool)
+    if still is not None:
+        import cv2
+        gh, gw = ref[::step, ::step].shape[:2]
+        base = cv2.resize(still.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST).ravel() > 0
     fits = []
     for f in frames:
         x = f[::step, ::step].reshape(-1, 3).astype(np.float32)
-        keep = np.ones(len(x), bool)
+        keep = base.copy()
         for _ in range(3):  # refit without the moving pixels (largest residuals)
             ab = [linfit(x[keep, c], r[keep, c]) for c in range(3)]
             res = np.abs(np.stack([x[:, c]*a+b for c, (a, b) in enumerate(ab)], 1)-r).mean(1)
-            keep = res <= np.percentile(res, 70)
+            keep = base & (res <= np.percentile(res[base], 70))
         fits.append(ab)
     # No temporal smoothing: each fit uses tens of thousands of still pixels, so it is already stable (0.4–0.6
     # levels of residual flicker in tests), while smoothing lagged behind real drift and added up to 3 levels.
@@ -268,10 +282,13 @@ def apply_fits(frames, fits):
 
 def still_mask(frames):
     """Pixels that barely move over the clip (after removing each frame's global brightness)."""
+    # 用原始亮度算波动，不减每帧整体均值：大面积变化（如黑色窗帘盖住近半画面）会让整体均值大幅变化，
+    # 减掉后所有背景都像在动，误报亮度漂移（2026-11-15 小新拉窗帘：白底实测恒为252，旧算法报18.9级）。
     small = frames[:, ::8, ::8].mean(3).astype(np.float32)
-    small -= small.mean((1, 2), keepdims=True)
     spread = small.std(0)
-    return spread <= np.percentile(spread, 60)
+    # 默认取最稳的60%像素；运动区域超过四成时，第60百分位已落进运动区，改用“比最稳三成略宽”的门槛
+    limit = min(np.percentile(spread, 60), max(4*np.percentile(spread, 30), 3.0))
+    return spread <= limit
 
 
 def checks(frames, mask, key=-1):
@@ -457,16 +474,23 @@ def resample_motion(frames, positions):
                 return field
             forward, backward = flow(grey[i], grey[i+1]), flow(grey[i+1], grey[i])
             last_pair = i
+        mode = cv2.INTER_CUBIC if SHARP_RESAMPLE else cv2.INTER_LINEAR
         a = cv2.remap(frames[i].astype(np.float32), gx-alpha*forward[..., 0], gy-alpha*forward[..., 1],
-                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                      mode, borderMode=cv2.BORDER_REPLICATE)
         b = cv2.remap(frames[i+1].astype(np.float32), gx-(1-alpha)*backward[..., 0], gy-(1-alpha)*backward[..., 1],
-                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        result.append(np.clip(np.rint(a*(1-alpha)+b*alpha), 0, 255).astype(np.uint8))
+                      mode, borderMode=cv2.BORDER_REPLICATE)
+        weight = alpha
+        if SHARP_RESAMPLE:
+            weight = float(np.clip((alpha-.5)/.12+.5, 0, 1))
+            weight = weight*weight*(3-2*weight)
+        result.append(np.clip(np.rint(a*(1-weight)+b*weight), 0, 255).astype(np.uint8))
     return np.stack(result)
 
 
-def resample_by_motion(frames, progress, region):
-    """按位移进度重排；去掉几乎无位移的内部参考帧，避免插值器延续停顿。"""
+def resample_by_motion(frames, progress, region, blur=0):
+    """按位移进度重排；去掉几乎无位移的内部参考帧，避免插值器延续停顿。
+    blur>1（--motion-blur）：锁屏窗口只有 14 个采样，大幅动作在手机上一跳一跳；每个输出帧改为在
+    “上一帧到本帧”后半段时间里取 blur 个子采样求平均，相当于 180° 快门的动态模糊。首帧和最后一帧（封面）不模糊。"""
     arc = motion_progress(frames, region)
     steps = np.diff(arc)
     keep = np.r_[0, np.flatnonzero(steps > steps.max()*.02)+1]
@@ -474,7 +498,20 @@ def resample_by_motion(frames, progress, region):
         # 最后仍使用原始收尾姿态，而不多插入一个几乎相同的静止参考。
         keep[-1] = len(frames)-1
     positions = np.interp(progress, arc[keep], np.arange(len(keep)))
-    return resample_motion(frames[keep], positions)
+    if blur <= 1 or len(positions) < 3:
+        return resample_motion(frames[keep], positions)
+    groups, flat = [], []
+    for k, pos in enumerate(positions):
+        sub = [pos] if k in (0, len(positions)-1) else list(np.linspace(pos-(pos-positions[k-1])*.5, pos, blur))
+        sub = [x for x in sub if not flat or x > flat[-1]+1e-6]
+        groups.append(len(sub)); flat.extend(sub)
+    rendered = resample_motion(frames[keep], np.asarray(flat))
+    out, i = [], 0
+    for n in groups:
+        if n == 0:
+            out.append(out[-1]); continue
+        out.append(np.clip(np.rint(rendered[i:i+n].astype(np.float32).mean(0)), 0, 255).astype(np.uint8)); i += n
+    return np.stack(out)
 
 
 def lock_screen_timeline(frames, burst, fps=FPS, profile=None, motion_region=None):
@@ -491,7 +528,7 @@ def lock_screen_timeline(frames, burst, fps=FPS, profile=None, motion_region=Non
         step = max(before/lead, fps/FPS)
         prefix = frames[np.rint(np.clip(before-step*np.arange(lead, 0, -1), 0, None)).astype(int)]
         # 按录屏中实际经历的时间分配动作，抵消手机接近封面时的逐渐减速。
-        tail = (resample_by_motion(frames[before:], progress, motion_region) if motion_region is not None
+        tail = (resample_by_motion(frames[before:], progress, motion_region, blur=MOTION_BLUR) if motion_region is not None
                 else resample_motion(frames[before:], progress*burst))
         head = np.concatenate([prefix, tail])
         return np.concatenate([head, head[-2::-1]])[:FRAMES]
@@ -503,22 +540,80 @@ def lock_screen_timeline(frames, burst, fps=FPS, profile=None, motion_region=Non
     return np.concatenate([head, head[-2::-1]])[:FRAMES]
 
 
-def encode(frames, path, size=(OUT_W, OUT_H)):
-    """1080x1920 H.264 full range sRGB transfer / BT709 matrix at 30 fps, no B-frames, muxed with the iPhone Live Photo metadata template.
-    (size: the desk preview is 1080x1440 like the static set's posters.)"""
-    out_w, out_h = size
-    if not MUX.is_file() or MUX.stat().st_mtime < MUX_SRC.stat().st_mtime:
-        run(['swiftc', '-O', str(MUX_SRC), '-o', str(MUX)])
-    h, w = frames.shape[1:3]
+def _smooth_rows(line, sigma):
+    """沿第0轴高斯平滑 (n, 3) 颜色序列。"""
+    r = max(1, int(3*sigma))
+    k = np.exp(-0.5*(np.arange(-r, r+1)/sigma)**2)
+    padded = np.pad(line, ((r, r), (0, 0)), mode='reflect' if len(line) > r else 'edge')
+    return np.stack([np.convolve(padded[:, c], k/k.sum(), mode='valid') for c in range(line.shape[1])], 1)
+
+
+def backdrop_pad(img, left, top, right, bottom):
+    """补边：颜色取边缘向内一条带的逐行（逐列）均值再平滑，不复制最外一列像素。
+    旧做法 fillborders=smear 把单列噪点拉成竖向拉丝，生成视频的亮边也被拉宽，两边色调与中间不一致（2026-11-16 用户反馈）。"""
+    img = np.asarray(img)
+    h, w = img.shape[:2]
+    out = np.zeros((h+top+bottom, w+left+right, 3), np.float32)
+    out[top:top+h, left:left+w] = img
+    skip, band = min(EDGE_SKIP, w//8), max(1, min(EDGE_BAND, w//4))
+    sigma = max(2.0, h/80)
+    if left:
+        out[top:top+h, :left] = _smooth_rows(img[:, skip:skip+band].astype(np.float32).mean(1), sigma)[:, None]
+    if right:
+        out[top:top+h, left+w:] = _smooth_rows(img[:, w-skip-band:w-skip].astype(np.float32).mean(1), sigma)[:, None]
+    rows, full_w = out[top:top+h], out.shape[1]
+    skip, band = min(EDGE_SKIP, h//8), max(1, min(EDGE_BAND, h//4))
+    sigma = max(2.0, full_w/80)
+    if top:
+        out[:top] = _smooth_rows(rows[skip:skip+band].mean(0), sigma)[None]
+    if bottom:
+        out[top+h:] = _smooth_rows(rows[h-skip-band:h-skip].mean(0), sigma)[None]
+    # 画面最外几列（生成视频的亮/暗边）渐变到补边颜色，交界处不留台阶（气球交界原有3.5级）
+    fw, fh = min(EDGE_SKIP+12, w//4), min(EDGE_SKIP+12, h//4)
+    ramp_x = (np.arange(fw, dtype=np.float32)+1)/(fw+1)
+    ramp_y = (np.arange(fh, dtype=np.float32)+1)/(fh+1)
+    if left:
+        edge = out[:, left-1:left]
+        out[:, left:left+fw] = edge*(1-ramp_x[None, :, None])+out[:, left:left+fw]*ramp_x[None, :, None]
+    if right:
+        edge = out[:, left+w:left+w+1]
+        seg = out[:, left+w-fw:left+w]
+        out[:, left+w-fw:left+w] = edge*(1-ramp_x[::-1][None, :, None])+seg*ramp_x[::-1][None, :, None]
+    if top:
+        edge = out[top-1:top]
+        out[top:top+fh] = edge*(1-ramp_y[:, None, None])+out[top:top+fh]*ramp_y[:, None, None]
+    if bottom:
+        edge = out[top+h:top+h+1]
+        seg = out[top+h-fh:top+h]
+        out[top+h-fh:top+h] = edge*(1-ramp_y[::-1][:, None, None])+seg*ramp_y[::-1][:, None, None]
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def fit_canvas(img, out_w, out_h):
+    """等比缩放进画布，余下部分用平滑背景色补齐（不拉伸主体）。"""
+    import cv2
+    img = np.asarray(img)
+    h, w = img.shape[:2]
     scale = min(out_w/w, out_h/h)
     sw, sh = min(out_w, round(w*scale/2)*2), min(out_h, round(h*scale/2)*2)
+    if (sw, sh) != (w, h):
+        # 一律 Lanczos：与原 ffmpeg flags=lanczos 一致；INTER_AREA 缩小会把云朵绒毛再磨软约5%
+        img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_LANCZOS4)
     px, py = (out_w-sw)//2, (out_h-sh)//2
-    vf = f'scale={sw}:{sh}:flags=lanczos,pad={out_w}:{out_h}:{px}:{py}'
-    if px or py:  # edge colour into the padding (plain backdrop); the phone crops 9:16 to its taller screen anyway
-        vf += f',fillborders=left={px}:right={out_w-sw-px}:top={py}:bottom={out_h-sh-py}:mode=smear'
+    return backdrop_pad(img, px, py, out_w-sw-px, out_h-sh-py) if (px or py) else img
+
+
+def encode(frames, path, size=None):
+    """OUT_W×OUT_H (default 1080x1920; --live-size) H.264 full range sRGB transfer / BT709 matrix at 30 fps, no B-frames,
+    muxed with the iPhone Live Photo metadata template. (size: the desk preview is 1080x1440 like the static set's posters.)"""
+    out_w, out_h = size or (OUT_W, OUT_H)
+    if not MUX.is_file() or MUX.stat().st_mtime < MUX_SRC.stat().st_mtime:
+        run(['swiftc', '-O', str(MUX_SRC), '-o', str(MUX)])
+    if frames.shape[1:3] != (out_h, out_w):
+        frames = np.stack([fit_canvas(f, out_w, out_h) for f in frames])
     raw = path.with_suffix('.raw.mov')
-    run(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{w}x{h}', '-r', str(FPS), '-i', '-',
-         '-vf', vf + ',scale=out_color_matrix=bt709:out_range=pc,format=yuvj420p', '-an',
+    run(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{out_w}x{out_h}', '-r', str(FPS), '-i', '-',
+         '-vf', 'scale=out_color_matrix=bt709:out_range=pc,format=yuvj420p', '-an',
          '-c:v', 'libx264', '-profile:v', 'high', '-crf', '14', '-preset', 'slow', '-bf', '0',
          '-video_track_timescale', '600', '-color_primaries', 'bt709', '-color_trc', 'iec61966-2-1', '-colorspace', 'bt709',
          '-color_range', 'pc', str(raw)], input=frames.tobytes())
@@ -536,6 +631,87 @@ def write_cover(video, path, frame=STILL):
     png.unlink()
 
 
+def decoded_frame(video, frame=STILL):
+    """编码后视频某一帧的RGB（与 write_cover 同一解码方式）。"""
+    w, h = probe(str(video))[:2]
+    raw = run(['ffmpeg', '-v', 'error', '-i', str(video), '-vf',
+               f'select=eq(n\\,{frame}),scale=in_color_matrix=bt709:in_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24',
+               '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']).stdout
+    return np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+
+
+def detail_level(frame, mask=None, block=32, percentile=90):
+    """细节量：1~2px 与 2~4px 两个带通幅度之和，按 block 小块求均值，取 mask 内小块的第90百分位。
+    按小块取高位数，比整幅标准差更贴近主体纹理本身（整幅会被高对比轮廓或大片平底主导；2026-11-16 小新云朵
+    离线对照：第90百分位求得的锐化量让收尾云朵追平开头 1.775/1.781，整幅标准差只给到 0.05 几乎不动）。"""
+    import cv2
+    g = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    b1, b2, b4 = (cv2.GaussianBlur(g, (0, 0), s) for s in (1, 2, 4))
+    energy = np.abs(b1-b2)+np.abs(b2-b4)
+    h, w = g.shape
+    hb, wb = h//block, w//block
+    if not hb or not wb:
+        return float(energy.mean())
+    tiles = energy[:hb*block, :wb*block].reshape(hb, block, wb, block).mean((1, 3))
+    if mask is not None:
+        keep = mask[:hb*block, :wb*block].reshape(hb, block, wb, block).mean((1, 3)) > 0.5
+        if keep.any():
+            tiles = tiles[keep]
+    return float(np.percentile(tiles, percentile))
+
+
+def motion_mask(frames):
+    """整段有运动经过的像素（still_mask 取反、放大回原尺寸并外扩）。主体从开头位置移到收尾位置，
+    这块区域在开头和收尾都包含同一个主体加一片背景，细节量可以直接比较。"""
+    import cv2
+    h, w = frames.shape[1:3]
+    moving = (~still_mask(frames)).astype(np.uint8)
+    moving = cv2.resize(moving, (w, h), interpolation=cv2.INTER_NEAREST)
+    return cv2.dilate(moving, np.ones((25, 25), np.uint8)) > 0
+
+
+def match_tail_detail(timeline, frames=TAIL_DETAIL_FRAMES, max_amount=1.5):
+    """锁屏窗口（封面前 frames 帧）细节低于开头静止段时逐帧轻度锐化到开头水平，只抬不降；锐化量向封面单调不减，
+    避免忽清忽糊，镜像段同步。只在运动主体区域比较（整幅比较会被清晰的轮廓拉平，云朵仍软7%）。
+    2026-11-16 小新云朵：源片收尾云朵比开头软约12%，动画一停就显糊。"""
+    import cv2
+    first = STILL-frames
+    if first < 1:
+        return timeline, []
+    mask = motion_mask(timeline[:STILL+1])
+    if mask.mean() < 0.01:
+        mask = None
+    target = float(np.median([detail_level(f, mask) for f in timeline[:first:max(1, first//6)]]))
+    amounts, out = [], timeline.copy()
+    for k in range(first, STILL+1):
+        f = timeline[k].astype(np.float32)
+        hp = f-cv2.GaussianBlur(f, (0, 0), 1.2)
+        amount = 0.0
+        while amount < max_amount and detail_level(np.clip(f+amount*hp, 0, 255).astype(np.uint8), mask) < target:
+            amount = round(amount+0.05, 2)
+        amounts.append(max([amount, *amounts]))  # 单调不减
+    for k, amount in zip(range(first, STILL+1), amounts):
+        if amount:
+            f = timeline[k].astype(np.float32)
+            frame = np.clip(np.rint(f+amount*(f-cv2.GaussianBlur(f, (0, 0), 1.2))), 0, 255).astype(np.uint8)
+            out[k] = frame
+            if 2*STILL-k < len(out) and k != STILL:
+                out[2*STILL-k] = frame  # 片尾是前半段的镜像
+    return out, amounts
+
+
+def write_sharp_cover(big, video, path, frame=STILL, size=(COVER_W, COVER_H)):
+    """高清封面：AI超分后的封面姿势，按视频同样方式放进9:16画布；再把低频颜色锁到编码视频的同一帧，
+    只多出细节、不改明暗，播完切回封面时不跳亮度（色彩门照常检查）。"""
+    import cv2
+    cover = fit_canvas(np.asarray(big.convert('RGB')), *size).astype(np.float32)
+    ref = cv2.resize(decoded_frame(video, frame), size, interpolation=cv2.INTER_CUBIC).astype(np.float32)
+    sigma = size[0]/270  # 约8px：只校正颜色和明暗，不把视频的模糊带回来
+    cover += cv2.GaussianBlur(ref, (0, 0), sigma)-cv2.GaussianBlur(cover, (0, 0), sigma)
+    Image.fromarray(np.clip(np.rint(cover), 0, 255).astype(np.uint8)).save(
+        path, quality=97, subsampling=0, icc_profile=RGB_ICC)
+
+
 def cover_vs_video(video, cover, index=STILL, details=False):
     """Mean per-channel difference between the still frame as Apple decodes the video and the cover as the phone
     shows it (its ICC profile applied), both rendered to sRGB with Core Graphics."""
@@ -544,10 +720,12 @@ def cover_vs_video(video, cover, index=STILL, details=False):
     import Quartz
     from Foundation import NSURL
 
-    def pixels(img):
-        w, h = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+    def pixels(img, size=None):
+        # size: 高清封面缩到视频尺寸再比较（封面可以比视频大，手机按屏幕缩放显示）
+        w, h = size or (Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img))
         ctx = Quartz.CGBitmapContextCreate(None, w, h, 8, w*4, Quartz.CGColorSpaceCreateWithName(Quartz.kCGColorSpaceSRGB),
                                            Quartz.kCGImageAlphaNoneSkipLast)
+        Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
         Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, w, h), img)
         return np.frombuffer(Quartz.CGBitmapContextGetData(ctx).as_buffer(w*h*4), np.uint8).reshape(h, w, 4)[..., :3].copy()  # before ctx is freed
     gen = AVFoundation.AVAssetImageGenerator.assetImageGeneratorWithAsset_(
@@ -557,7 +735,8 @@ def cover_vs_video(video, cover, index=STILL, details=False):
     frame, _ = gen.copyCGImageAtTime_actualTime_error_(CoreMedia.CMTimeMake((index*2+1)*10, 600), None, None)  # mid-frame
     photo = Quartz.CGImageSourceCreateImageAtIndex(
         Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(cover)), None), 0, None)
-    v, c = pixels(frame).astype(np.float32), pixels(photo).astype(np.float32)
+    v = pixels(frame).astype(np.float32)
+    c = pixels(photo, (v.shape[1], v.shape[0])).astype(np.float32)
     metrics = colour_match_metrics(v, c)
     return metrics if details else metrics['mean_rgb']
 
@@ -649,6 +828,44 @@ def verify_colour_set(folder, still_name, video_name):
     return result
 
 
+def judder(frames):
+    """检测周期跳步：3.0 等模型输出常见“每5帧一大步”（像低帧率硬转30帧）。按全画面光流位移逐帧速度，
+    找出某个固定相位的帧比平滑速度系统性偏快的周期。返回 (程度, 周期)；程度≥JUDDER_LIMIT 才处理。"""
+    h, w = frames.shape[1:3]
+    try:
+        steps = np.diff(motion_progress(frames, (0, 0, w, h)))
+    except ValueError:
+        return 0.0, None
+    r = 18
+    k = np.exp(-0.5*(np.arange(-r, r+1)/6)**2)
+    smooth = np.convolve(np.pad(steps, r, mode='edge'), k/k.sum(), mode='valid')
+    moving = np.flatnonzero(smooth > 0.25*smooth.max())
+    rel = steps[moving]/smooth[moving]-1
+    best = (0.0, None)
+    for period in (4, 5, 6):
+        for phase in range(period):
+            on = moving % period == phase
+            if on.sum() >= 3 and (~on).sum() >= 3:
+                score = float(rel[on].mean()-rel[~on].mean())
+                if score > best[0]:
+                    best = (score, period)
+    return round(best[0], 3), best[1]
+
+
+def dejudder(frames, period):
+    """去跳步：位移进度按一个周期做滑动平均（正好抵消周期跳步，几乎不改动作快慢），再用光流重排；首末帧不变。"""
+    h, w = frames.shape[1:3]
+    region = (0, 0, w, h)
+    arc = motion_progress(frames, region)
+    r = period//2
+    smooth = np.convolve(np.pad(arc, r, mode='edge'), np.ones(2*r+1)/(2*r+1), mode='valid')
+    smooth = np.maximum.accumulate(smooth)
+    smooth = (smooth-smooth[0])/(smooth[-1]-smooth[0])*(arc[-1]-arc[0])+arc[0]
+    out = resample_by_motion(frames, smooth, region)
+    out[0], out[-1] = frames[0], frames[-1]
+    return out
+
+
 def save_approach(frames, fps, path):
     """The repaired, arranged motion at its own speed (ends on the cover), near-lossless, for the desk preview."""
     h, w = frames.shape[1:3]
@@ -668,6 +885,7 @@ def qa_sheet(before, after, path):
 
 
 def main():
+    global SHARP_RESAMPLE, MOTION_BLUR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('video', help='Downloaded image-to-video clip (mp4/mov)')
     ap.add_argument('--title', required=True)
@@ -680,6 +898,12 @@ def main():
     ap.add_argument('--colour-reference', help='图生视频输入原图：首帧须同构图；全片固定校色，五样成品共用')
     ap.add_argument('--playback-profile', default=str(DEFAULT_PROFILE), help='默认使用当前手机已验收配置；可指定其他曲线JSON，legacy只用于历史对照')
     ap.add_argument('--motion-region', help='与--playback-profile合用：源视频动作区域x0,y0,x1,y1，按实际位移修正原片速度起伏')
+    ap.add_argument('--motion-blur', type=int, default=0, help='锁屏窗口帧加动态模糊的子采样数（如 8）：大幅动作在 14 帧锁屏播放里不再一跳一跳，封面不受影响；默认关闭')
+    ap.add_argument('--sharp-resample', action='store_true', help='插帧保清晰：三次插值、大部分帧只用一侧原图变形（细密纹理如气球用；默认关闭，保持已验收算法）')
+    ap.add_argument('--cover-source', choices=['ai', 'video'], default='ai',
+                    help='封面来源：ai=SeedVR2超分高清封面（默认，气球等硬边物体更清楚）；video=编码视频封面帧原样'
+                         '（云朵、毛绒等蓬松纹理用：超分会把绒毛抹平，缩到手机尺寸反而比视频糊，2026-11-16 小新云朵）')
+    ap.add_argument('--no-dejudder', action='store_true', help='不做自动去跳步（默认检测到周期跳步就先处理源视频）')
     ap.add_argument('--no-repair', action='store_true', help='Skip the brightness/colour repair (checks still run)')
     ap.add_argument('--label-box', help='Personal use only: platform label box x0,y0,x1,y1 in video pixels to fill from --still')
     ap.add_argument('--still', help='The original still the clip was generated from (fills the label box)')
@@ -690,6 +914,8 @@ def main():
                                          'with these intro lines; local only, not uploaded')
     ap.add_argument('--post-tags', help='Theme hashtags for 上传信息 (with --post-intro)')
     a = ap.parse_args()
+    SHARP_RESAMPLE = a.sharp_resample
+    MOTION_BLUR = a.motion_blur
     if not Path(a.video).is_file():
         ap.error(f'video not found: {a.video}')
     if not MAKELIVE.is_file():
@@ -725,6 +951,25 @@ def main():
         work = ROOT/'output'/'live-colour'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         colour_reference = match_reference_video(a.video, a.colour_reference, work/'corrected.mkv')
         a.video = str(work/'corrected.mkv')
+    # 去跳步作用在整条源视频上，原视频、生产视频、预览、实况全部用同一份（用户 2026-11-15 要求做成自动步骤）。
+    # 已验收基准片按原配方复现，不处理。
+    dejudder_info = {'status': 'skipped_by_flag'} if a.no_dejudder else {'status': 'skipped_baseline'} if baseline else None
+    if dejudder_info is None:
+        w0, h0 = probe(a.video)[:2]
+        whole = read_frames(a.video, 0, probe(a.video, include_duration=True)[3], (w0, h0))
+        score, period = judder(whole)
+        dejudder_info = {'score': score, 'period': period, 'limit': JUDDER_LIMIT}
+        if period and score >= JUDDER_LIMIT:
+            fixed_clip = dejudder(whole, period)
+            after_score = judder(fixed_clip)[0]
+            work = ROOT/'output'/'live-dejudder'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+            work.mkdir(parents=True, exist_ok=True)
+            save_approach(fixed_clip, probe(a.video)[2], work/'dejuddered.mkv')
+            a.video = str(work/'dejuddered.mkv')
+            dejudder_info.update(status='applied', score_after=after_score, video=a.video)
+            print(f'去跳步：周期{period}帧，程度 {score} → {after_score}', file=sys.stderr)
+        else:
+            dejudder_info['status'] = 'not_needed'
     w, h, fps, duration = probe(a.video, include_duration=True)
     if a.start >= duration:
         raise ValueError('片段起点不在源片时长内')
@@ -735,7 +980,18 @@ def main():
     frames, label = (remove_label(source, box, a.still, ref=key) if box else (source, None))
     mask = still_mask(frames)
     before = checks(frames, mask, key)
-    fixed = frames if a.no_repair else apply_fits(frames, colour_fits(frames, frames[key]))
+    fits = None if a.no_repair else colour_fits(frames, frames[key])
+    if fits is not None and (np.abs(fits[:, :, 0]-1) > .15).any():
+        # 增益偏离超过 15% 说明拟合吃进了运动像素（或背景太单一，增益不可信）：改为只在整段静止的背景像素上
+        # 求每帧每通道的亮度偏移，增益固定为 1，只修亮度漂移、不压对比度
+        step = max(1, min(frames.shape[1:3])//270)
+        import cv2
+        gh, gw = frames[0, ::step, ::step].shape[:2]
+        base = cv2.resize(mask.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST) > 0
+        r = frames[key, ::step, ::step].astype(np.float32)[base]
+        fits = np.array([[[1.0, float(np.median(r[:, c]-f[::step, ::step].astype(np.float32)[base][:, c]))] for c in range(3)]
+                         for f in frames])
+    fixed = frames if fits is None else apply_fits(frames, fits)
     after = checks(fixed, mask, key)
     if profile is not None and motion_region is None:
         motion_region = detect_motion_region(fixed)
@@ -751,7 +1007,7 @@ def main():
     if profile is not None:
         approach[-burst-1:] = resample_by_motion(fixed[-burst-1:], np.linspace(0, 1, burst+1), motion_region)
     timeline_checks = checks(timeline[:STILL+1], mask, -1)
-    report = {'video': original_video, 'colour_reference': colour_reference, 'mode': a.mode, 'start': a.start, 'seconds': seconds, 'frames': len(fixed), 'fps': fps, 'actual_segment_seconds': round(len(fixed)/fps, 4),
+    report = {'video': original_video, 'colour_reference': colour_reference, 'dejudder': dejudder_info, 'mode': a.mode, 'start': a.start, 'seconds': seconds, 'frames': len(fixed), 'fps': fps, 'actual_segment_seconds': round(len(fixed)/fps, 4),
               'size': [w, h], 'source_checks': source_checks, 'reference_recipe_reused': bool(baseline), 'timeline_checks': timeline_checks, 'before': before, 'after': after, 'repaired': not a.no_repair, 'label_removed': label,
               'burst_frames': burst, 'burst_seconds': round(burst/fps, 2),
               'lock_screen_speedup': round(burst/window_frames*FPS/fps, 1),
@@ -763,7 +1019,8 @@ def main():
               'lock_screen_motion_share': round(window_share(fixed, burst), 2),
               'motion_distance_share': round(distance_share, 4) if distance_share is not None else None,
               'output': {'size': [OUT_W, OUT_H], 'fps': FPS, 'frames': FRAMES, 'still_frame': STILL,
-                         'cover': 'JPEG, encoded still frame, sRGB ICC; video sRGB transfer / BT709 matrix'}}
+                         'cover': (f'JPEG {COVER_W}x{COVER_H}, AI-upscaled cover pose colour-locked to the encoded still frame' if a.cover_source == 'ai'
+                                   else 'JPEG, encoded still frame')+', sRGB ICC; video sRGB transfer / BT709 matrix'}}
     warnings = []
     if label and label['ring_error_max'] > LABEL_ERROR_LIMIT:
         warnings.append(f'label patch differs from its surroundings by {label["ring_error_max"]} levels; '
@@ -791,9 +1048,19 @@ def main():
     safe = re.sub(r'[^\w\-一-鿿]', '-', a.title).strip('-')[:45] or 'wallpaper'
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
+        timeline, tail_amounts = match_tail_detail(timeline)
+        report['tail_detail'] = {'frames': TAIL_DETAIL_FRAMES, 'sharpen_amounts': tail_amounts}
+        # 封面姿势只超分一次：高清封面和4K静态壁纸共用（live_set.write_still）
+        from live_set import upscale_frame, STILL_SIZE
+        cover_big, cover_upscale = upscale_frame(timeline[STILL], STILL_SIZE)
         encode(timeline, temp/'live.mov')
         report['encoded_checks'] = verify_encoded_structure(temp/'live.mov')
-        write_cover(temp/'live.mov', temp/'live.jpg')
+        if a.cover_source == 'ai':
+            write_sharp_cover(cover_big, temp/'live.mov', temp/'live.jpg')
+            report['output']['cover_upscale'] = {k: v for k, v in cover_upscale.items() if k in ('model', 'scale', 'input_pixels', 'output_pixels')}
+        else:
+            write_cover(temp/'live.mov', temp/'live.jpg')
+        report['output']['cover_source'] = a.cover_source
         report['cover_match_details'] = cover_vs_video(temp/'live.mov', temp/'live.jpg', details=True)
         report['cover_vs_video'] = report['cover_match_details']['mean_rgb']
         validate_colour_match(report['cover_match_details'])
@@ -828,7 +1095,7 @@ def main():
         from live_preview import make_previews
         report['previews'] = make_previews(folder, a.timezone)
     from live_set import make_assets, make_set  # the set's only video (原视频.mp4) and the upscaled still
-    report['set'] = make_assets(folder, a.video, a.mode)
+    report['set'] = make_assets(folder, a.video, a.mode, big=(cover_big, cover_upscale))
     if a.post_intro:
         report['set'].update(make_set(folder, a.title, a.post_intro, a.post_tags or ''))
     from live_set import finish_local  # 预览.zip, then 原视频.mp4 leaves the folder (it stays in the set ZIP and the records)

@@ -49,16 +49,16 @@ class GenerateVideoTests(unittest.TestCase):
             gv.main()
 
     def test_payload_sends_a_downscaled_opaque_first_frame(self):
-        body = gv.payload(self.image, '揉眼睛', '1080P', 5, model='wan3.0-video')
+        body = gv.payload(self.image, '揉眼睛', '480P', 5, model='wan3.0-video')
         self.assertEqual(body['model'], 'wan3.0-video')
-        self.assertEqual(body['parameters'], {'resolution': '1080P', 'ratio': 'adaptive', 'duration': 5,
-                                              'audio': False, 'watermark': False})
+        self.assertEqual(body['parameters'], {'resolution': '480P', 'ratio': 'adaptive', 'duration': 5,
+                                              'audio': False, 'watermark': False, 'prompt_extend': False})
         media, = body['input']['media']
         self.assertEqual(media['type'], 'first_frame')
         head, data = media['url'].split(',', 1)
         self.assertEqual(head, 'data:image/jpeg;base64')
         frame = Image.open(io.BytesIO(base64.b64decode(data)))
-        self.assertEqual((frame.size, frame.mode), ((1080, 2392), 'RGB'))
+        self.assertEqual((frame.size, frame.mode), ((480, 1063), 'RGB'))
 
     def test_older_model_takes_the_first_frame_as_img_url(self):
         body = gv.payload(self.image, '揉眼睛', '720P', 3, model='wan2.6-i2v-flash')
@@ -67,6 +67,22 @@ class GenerateVideoTests(unittest.TestCase):
                                               'prompt_extend': False})
         self.assertTrue(body['input']['img_url'].startswith('data:image/jpeg;base64,'))
         self.assertNotIn('media', body['input'])
+
+    def test_negative_prompt_is_sent_only_when_given(self):
+        for model in gv.MODELS:
+            self.assertNotIn('negative_prompt', gv.payload(self.image, 'x', '1080P', 3, model=model)['input'])
+            body = gv.payload(self.image, 'x', '1080P', 3, model=model, negative='地上的金币')
+            self.assertEqual(body['input']['negative_prompt'], '地上的金币')
+
+    def test_last_frame_goes_into_media_on_wan3_only(self):
+        body = gv.payload(self.image, 'x', '480P', 3, model='wan3.0-video', last=self.image)
+        self.assertEqual([m['type'] for m in body['input']['media']], ['first_frame', 'last_frame'])
+        with self.assertRaises(ValueError):
+            gv.payload(self.image, 'x', '1080P', 3, model='wan2.6-i2v-flash', last=self.image)
+        urlopen, seen = replies()
+        with self.assertRaises(SystemExit), patch('sys.stderr', io.StringIO()):
+            self.run_main(str(self.image), '--prompt', 'x', '--last-frame', str(self.image), urlopen=urlopen)
+        self.assertEqual(seen, [])
 
     def test_resolution_the_model_lacks_creates_no_task(self):
         urlopen, seen = replies()
@@ -178,6 +194,52 @@ class LockScreenWindowTests(unittest.TestCase):
         self.assertLess(lp.window_share(resting, 36), lp.WINDOW_SHARE_MIN)
 
 
+class DejudderTests(unittest.TestCase):
+    @staticmethod
+    def clip(steps):
+        import numpy as np
+        y = np.r_[0, np.cumsum(steps)].round().astype(int)
+        frames = np.full((len(y), 240, 120, 3), 240, np.uint8)
+        for i, top in enumerate(y):
+            frames[i, 10+top:40+top, 40:80] = (200, 40, 40)
+            frames[i, 10+top:40+top:4, 40:80] = (20, 20, 20)   # 纹理，便于光流
+        return frames
+
+    def test_periodic_big_step_is_detected_and_smoothed(self):
+        import live_photo as lp
+        jerky = self.clip([1, 1, 1, 1, 6]*8)                     # 每5帧一大步
+        score, period = lp.judder(jerky)
+        self.assertGreaterEqual(score, lp.JUDDER_LIMIT)
+        self.assertEqual(period, 5)
+        fixed = lp.dejudder(jerky, period)
+        self.assertEqual(len(fixed), len(jerky))
+        self.assertTrue((fixed[0] == jerky[0]).all() and (fixed[-1] == jerky[-1]).all())   # 首末画面不变
+        self.assertLess(lp.judder(fixed)[0], score/2)
+
+    def test_even_motion_is_left_alone(self):
+        import live_photo as lp
+        self.assertLess(lp.judder(self.clip([2]*40))[0], lp.JUDDER_LIMIT)
+
+
+class StillMaskTests(unittest.TestCase):
+    def test_curtain_covering_half_the_frame_is_not_brightness_drift(self):
+        import numpy as np
+        import live_photo as lp
+        # 白底恒为252，黑色窗帘从上往下盖住一半画面：背景没有漂移，检查不能误报
+        frames = np.full((30, 160, 90, 3), 252, np.uint8)
+        for i in range(30):
+            frames[i, :int(80*i/29)] = 0
+        result = lp.checks(frames, lp.still_mask(frames))
+        self.assertLessEqual(result['drift_max'], 0.5)
+
+    def test_real_global_drift_is_still_reported(self):
+        import numpy as np
+        import live_photo as lp
+        frames = np.stack([np.full((160, 90, 3), 200+i//3, np.uint8) for i in range(30)])
+        frames[:, 60:100, 30:60] = np.arange(30, dtype=np.uint8)[:, None, None, None]*8  # 小块运动区域
+        self.assertGreater(lp.checks(frames, lp.still_mask(frames))['drift_max'], 5)
+
+
 class PlaybackProfileTests(unittest.TestCase):
     def test_motion_compensation_follows_fractional_positions_and_preserves_endpoints(self):
         import numpy as np
@@ -249,11 +311,17 @@ class VerifiedWorkflowTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as zipped:
                 self.assertEqual(set(zipped.namelist()), {package.name+'/'+name for name in expected} | {ls.VIDEO_NAME, ls.STILL_NAME})
                 self.assertEqual(zipped.read(ls.VIDEO_NAME), b'mp4')
+                self.assertNotIn(ls.PRODUCTION_NAME, zipped.namelist())
                 self.assertEqual(zipped.read(ls.STILL_NAME), b'static')
                 for name, data in expected.items():
                     self.assertEqual(zipped.read(package.name+'/'+name), data)
             before = archive.read_bytes()
             self.assertEqual(ls.archive_live_collection(Path(tmp)).read_bytes(), before)
+            second = f'静态壁纸2_{ls.STILL_SIZE[0]}x{ls.STILL_SIZE[1]}.jpg'   # 第二张静态壁纸也进整套ZIP
+            (Path(tmp)/second).write_bytes(b'static 2')
+            with zipfile.ZipFile(ls.archive_live_collection(Path(tmp))) as zipped:
+                self.assertEqual(zipped.read(second), b'static 2')
+                self.assertIn(ls.STILL_NAME, zipped.namelist())
             (package/'metadata.plist').unlink()
             with self.assertRaisesRegex(ValueError, '完整包含'):
                 ls.archive_live_collection(Path(tmp))
@@ -285,12 +353,88 @@ class VerifiedWorkflowTests(unittest.TestCase):
         self.assertGreater(rows[0], 200); self.assertLess(rows[-1], v.SIZE[1]-200)   # 主体完整留在画面里
         self.assertTrue((out[0, 0, 0] == 250).all())   # 没有手机、圆角或界面，四角就是壁纸
 
+    def test_full_preview_keeps_a_subject_that_moves_down_during_the_clip(self):
+        import numpy as np
+        import live_preview as v
+        # 主体从画面顶部移到中下部（小新拉窗帘）：开头的主体也不能被裁掉
+        frames = np.full((3, 2120, 978, 3), 250, np.uint8)
+        for i, y in enumerate((20, 400, 800)):
+            frames[i, y:y+400, 300:700] = (40, 160, 200)
+            frames[i, y:y+400:20, 300:700] = (10, 10, 10)
+        out = v.full_frames(frames)
+        for f in out:
+            rows = np.flatnonzero((np.abs(f.astype(int)-250).sum(axis=2) > 60).any(axis=1))
+            self.assertGreater(len(rows), 0)
+            self.assertGreater(rows[0], 0); self.assertLess(rows[-1], v.SIZE[1]-1)   # 每一帧主体都完整
+
+    def test_crop_window_stays_fixed_on_small_motion_despite_background_edges(self):
+        import numpy as np
+        import live_preview as v
+        # 小新睡泡（2026-11-18）：背景上下各有一条色块分界线，只有中间的鼻涕泡在动；窗口必须整段固定、罩住动作
+        frames = np.full((8, 2120, 978, 3), 250, np.uint8)
+        frames[:, :300] = (60, 200, 200); frames[:, 1900:] = (240, 80, 80)
+        for i in range(len(frames)):
+            r = 40 + 8*i
+            frames[i, 1200-r:1200+r, 489-r:489+r] = (120, 120, 120)
+        left, tops, crop_w, crop_h = v.crop_track(frames, (3, 4))
+        self.assertEqual(len(set(tops)), 1, '只有小动作时窗口不能上下走')
+        self.assertLessEqual(tops[0], 1200-96); self.assertGreaterEqual(tops[0]+crop_h, 1200+96)
+        # 全屏预览是慢放的：前半段静止、后半段每帧只变一点，整帧还带轻微噪声，窗口仍须固定
+        rng = np.random.default_rng(0)
+        slow = np.repeat(frames[:1], 40, axis=0)
+        for i in range(40):
+            r = 40 + i*56//39
+            slow[i, 1200-r:1200+r, 489-r:489+r] = (120, 120, 120)
+        slow = np.concatenate([np.repeat(slow[:1], 40, axis=0), slow])
+        slow = np.clip(slow.astype(int)+rng.integers(-2, 3, slow.shape), 0, 255).astype(np.uint8)
+        left, tops, crop_w, crop_h = v.crop_track(slow, (3, 4))
+        self.assertEqual(len(set(tops)), 1, '慢放预览里窗口也不能上下走')
+
+    def test_full_preview_follows_a_subject_too_tall_to_fit_one_window(self):
+        import numpy as np
+        import live_preview as v
+        # 主体从顶部一路降到底部，总活动范围比 3:4 窗口高：窗口跟随，每帧主体都完整
+        frames = np.full((6, 2120, 978, 3), 250, np.uint8)
+        for i, y in enumerate(np.linspace(20, 1500, 6).astype(int)):
+            frames[i, y:y+500, 300:700] = (40, 160, 200)
+            frames[i, y:y+500:20, 300:700] = (10, 10, 10)
+        out = v.full_frames(frames)
+        for f in out:
+            rows = np.flatnonzero((np.abs(f.astype(int)-250).sum(axis=2) > 60).any(axis=1))
+            self.assertGreater(rows[0], 0); self.assertLess(rows[-1], v.SIZE[1]-1)
+
+    def test_production_video_repeats_frames_and_keeps_previous_on_failure(self):
+        import live_photo as lp
+        import live_set as ls
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder/ls.VIDEO_NAME
+            lp.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x96:rate=10:duration=0.6',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(source)])
+            target = ls.write_production_video(folder)
+            def hashes(path):
+                raw = lp.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 'framemd5', '-']).stdout.decode()
+                return [line.split(',')[-1].strip() for line in raw.splitlines() if not line.startswith('#')]
+            result = hashes(target)
+            self.assertEqual(len(result), len(hashes(source))*2)
+            import numpy as np
+            raw = lp.run(['ffmpeg', '-v', 'error', '-i', str(target), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']).stdout
+            frames = np.frombuffer(raw, np.uint8).reshape(-1, 80, 60, 3).astype(float)
+            self.assertLess(np.abs(frames[:6]-frames[6:]).mean(), 2)
+            self.assertEqual(lp.probe(str(target)), (60, 80, 10.0))
+            previous = target.read_bytes()
+            with patch.object(lp, 'run', side_effect=RuntimeError('模拟生成失败')):
+                with self.assertRaisesRegex(RuntimeError, '模拟生成失败'):
+                    ls.write_production_video(folder)
+            self.assertEqual(target.read_bytes(), previous)
+            self.assertFalse(list(folder.glob('.production-*')))
+
     def test_finish_local_moves_original_video_out_and_reupload_still_works(self):
         import zipfile
         import live_photo as lp
         import live_set as ls
         import quark_upload as quark
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as records, patch.object(lp, 'RECORDS', Path(records)):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as records, patch.object(lp, 'RECORDS', Path(records)), patch.object(ls, 'write_production_video', side_effect=lambda folder: (Path(folder)/ls.PRODUCTION_NAME).write_bytes(b'double')):
             folder = Path(tmp)/'主题实况_20261114';folder.mkdir()
             for pvt in ('20261114-160000-123_live.pvt', '01-实况预览.pvt', '02-锁屏预览.pvt', '03-全屏预览.pvt'):
                 (folder/pvt).mkdir()
@@ -302,14 +446,16 @@ class VerifiedWorkflowTests(unittest.TestCase):
             report = ls.finish_local(folder)
             # 本地八项；原视频只留在整套ZIP和工作源里。
             self.assertEqual(set(report['files']), {'20261114-160000-123.zip', '20261114-160000-123_live.pvt', ls.STILL_NAME,
-                                                    '01-实况预览.pvt', '02-锁屏预览.pvt', '03-全屏预览.pvt', '预览.zip', '上传信息.txt'})
+                                                    '01-实况预览.pvt', '02-锁屏预览.pvt', '03-全屏预览.pvt', '预览.zip', '上传信息.txt', ls.PRODUCTION_NAME})
             self.assertEqual((Path(records)/folder.name/lp.WORK_SOURCE/ls.VIDEO_NAME).read_bytes(), b'mp4')
             with zipfile.ZipFile(folder/'20261114-160000-123.zip') as zipped:
                 self.assertEqual(zipped.read(ls.VIDEO_NAME), b'mp4')
+                self.assertNotIn(ls.PRODUCTION_NAME, zipped.namelist())
             before = (folder/'20261114-160000-123.zip').read_bytes()
             self.assertEqual(ls.finish_local(folder)['files'], report['files'])   # 可重复运行
             _, files = quark.wallpapers(folder)                                    # 收尾后补传仍能找到整套ZIP
             self.assertEqual(files[0].read_bytes(), before)
+            self.assertNotIn(ls.PRODUCTION_NAME, [p.name for p in quark.extras(folder)])
             (Path(records)/folder.name/lp.WORK_SOURCE/ls.VIDEO_NAME).unlink()
             with self.assertRaisesRegex(ValueError, '缺少原视频'):
                 ls.archive_live_collection(folder)
@@ -387,6 +533,44 @@ class VerifiedWorkflowTests(unittest.TestCase):
             self.assertAlmostEqual((x.max()-x.min())/(y.max()-y.min()), 1, delta=.06)
             self.assertEqual(output.shape[:2], (478, 216))
             self.assertGreater(info['canvas_padding'][1], 0)
+
+    def test_padding_is_smooth_backdrop_not_smeared_edge(self):
+        """补边不复制最外一列：边缘噪点和亮边不得被拉成竖条（2026-11-16 小新云朵两边色调不一）。"""
+        import numpy as np
+        import live_photo as lp
+        rng = np.random.default_rng(0)
+        frame = np.full((400, 180, 3), 200, np.uint8)
+        frame[:, :3] = 212  # 生成视频常见的亮边（气球源片约3.5级，这里取更严的12级）
+        frame = np.clip(frame.astype(int)+rng.integers(-6, 7, frame.shape), 0, 255).astype(np.uint8)
+        out = lp.fit_canvas(frame, 270, 400)
+        self.assertEqual(out.shape, (400, 270, 3))
+        left = out[:, :40].astype(float)
+        self.assertLess(abs(left.mean()-200), 3)          # 色调与画面背景一致，不是亮边颜色
+        self.assertLess(left.std(axis=1).max(), 1.0)      # 同一行补边颜色一致（没有拉丝）
+        self.assertLess(np.abs(np.diff(left[:, 0], axis=0)).max(), 1.5)  # 竖直方向平滑
+        cols = out.astype(float).mean((0, 2))
+        self.assertLess(np.abs(np.diff(cols)).max(), 2.5)  # 12级亮边渐变后相邻列台阶降到2.5级以内
+
+    def test_tail_frames_sharpened_to_opening_detail_only_upwards(self):
+        """收尾比开头软时锐化到开头水平：锐化量单调不减、镜像段一致、开头不动、颜色不变；收尾不软时完全不动。"""
+        import numpy as np, cv2
+        import live_photo as lp
+        rng = np.random.default_rng(1)
+        sharp = cv2.GaussianBlur(np.clip(128+rng.normal(0, 40, (240, 160, 3)), 0, 255).astype(np.uint8), (0, 0), 0.8)
+        soft = cv2.GaussianBlur(sharp, (0, 0), 0.9)
+        head = np.stack([sharp if i < lp.STILL-lp.TAIL_DETAIL_FRAMES else soft for i in range(lp.STILL+1)])
+        timeline = np.concatenate([head, head[-2::-1]])[:lp.FRAMES]
+        out, amounts = lp.match_tail_detail(timeline)
+        target = lp.detail_level(sharp)
+        self.assertGreaterEqual(lp.detail_level(out[lp.STILL]), 0.97*target)
+        self.assertEqual(amounts, sorted(amounts))
+        np.testing.assert_array_equal(out[lp.STILL+3], out[lp.STILL-3])
+        np.testing.assert_array_equal(out[:lp.STILL-lp.TAIL_DETAIL_FRAMES], timeline[:lp.STILL-lp.TAIL_DETAIL_FRAMES])
+        self.assertLess(abs(out[lp.STILL].astype(float).mean()-timeline[lp.STILL].astype(float).mean()), 1)
+        same = np.stack([sharp]*lp.FRAMES)
+        unchanged, amounts = lp.match_tail_detail(same)
+        np.testing.assert_array_equal(unchanged, same)
+        self.assertFalse(any(amounts))
 
     def test_durable_profile_and_reference_integrity(self):
         import live_photo as lp

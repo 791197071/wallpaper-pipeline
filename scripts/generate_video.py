@@ -24,8 +24,10 @@ from PIL import Image, ImageOps
 API = 'https://cn-beijing.maas.qianwenaiapi.com/api/v1'
 # Resolutions each model offers. wan2.6-i2v-flash is the default (user, 2026-11-14: 0.75 yuan for 3 s at 1080P, about
 # 30% of wan3.0-video); it has no 480P and takes the first frame as input.img_url instead of input.media.
-# wan3.0-video-prime is the faster, dearer wan3.0 variant, worth using only on free quota.
-MODELS = {'wan3.0-video': ('480P', '720P', '1080P'), 'wan3.0-video-prime': ('480P', '720P', '1080P'),
+# 3.0 只用标准版、只用 480P（用户 2026-11-15：高速版 wan3.0-video-prime 免费额度用完后 0.45 元/秒，标准版 480P
+# 0.21 元/秒；要 1080P 就本地放大）。
+# 用户 2026-11-16 放开 3.0 的 1080P（约 0.84 元/秒，3 秒约 2.52 元）：480P 放大的清晰度不够；默认仍按 480P 试片。
+MODELS = {'wan3.0-video': ('480P', '1080P'),
           'wan2.6-i2v-flash': ('720P', '1080P')}
 MODEL = 'wan2.6-i2v-flash'
 DURATION = 3  # seconds; fixed (user, 2026-11-14) - clips are billed per second
@@ -47,18 +49,27 @@ def first_frame(image, resolution):
     return 'data:image/jpeg;base64,' + base64.b64encode(data.getvalue()).decode()
 
 
-def payload(image, prompt, resolution, duration, seed=None, model=MODEL):
+def payload(image, prompt, resolution, duration, seed=None, model=MODEL, negative=None, last=None):
     # No visible "AI生成" label, ever (user, 2026-11-14: the wallpapers are for personal use, not for sale).
     parameters = {'resolution': resolution, 'duration': duration, 'audio': False, 'watermark': False}
+    # 平台自动改写提示词：2.6 上改过角色表情，3.0 上疑似加了镜头推拉（2026-11-14），一律关掉
+    parameters['prompt_extend'] = False
     frame = first_frame(image, resolution)
     if model.startswith('wan3.0'):
         parameters['ratio'] = 'adaptive'
         source = {'media': [{'type': 'first_frame', 'url': frame}]}
+        # 首尾帧：开头和结尾两张图都定死，模型只补中间动作（只有 wan3.0 支持，2026-11-15 查官方文档）
+        if last:
+            source['media'].append({'type': 'last_frame', 'url': first_frame(last, resolution)})
+    elif last:
+        raise ValueError(f'{model} 不支持尾帧，首尾帧请用 wan3.0')
     else:
-        parameters['prompt_extend'] = False  # the platform's rewrite changed the character's expression (2026-11-14)
         source = {'img_url': frame}
     if seed is not None:
         parameters['seed'] = seed
+    # 负面提示词：否定写在正文里模型常反着做，放这里。注意 3.0 官方文档没列这个参数，可能被忽略（2026-11-15 查）
+    if negative:
+        source['negative_prompt'] = negative
     return {'model': model, 'input': {'prompt': prompt, **source}, 'parameters': parameters}
 
 
@@ -112,6 +123,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('image', nargs='?', help='Approved still; becomes the first frame')
     ap.add_argument('--prompt', help='The motion: one complete action that ENDS on the pose to rest on, camera fixed')
+    ap.add_argument('--last-frame', help='尾帧图（视频最后一帧），只有 wan3.0 支持')
+    ap.add_argument('--negative',help='负面提示词：画面里不能出现的东西，用逗号分隔')
     ap.add_argument('--model', choices=list(MODELS), default=MODEL)
     ap.add_argument('--resolution', choices=list(SHORT_SIDE), default='1080P',
                     help='1080P matches the Live Photo; on the default model a lower-resolution trial saves too little')
@@ -136,11 +149,16 @@ def main():
             ap.error(f'image not found: {a.image}')
         if a.resolution not in MODELS[a.model]:
             ap.error(f'{a.model} offers {"/".join(MODELS[a.model])}, not {a.resolution}')
-        body = payload(a.image, a.prompt, a.resolution, DURATION, a.seed, a.model)
+        if a.last_frame and not a.model.startswith('wan3.0'):
+            ap.error(f'{a.model} 不支持尾帧，首尾帧请用 wan3.0')
+        if a.last_frame and not Path(a.last_frame).is_file():
+            ap.error(f'last frame not found: {a.last_frame}')
+        body = payload(a.image, a.prompt, a.resolution, DURATION, a.seed, a.model, a.negative, a.last_frame)
         task = create(key, body)
         record = dest/f'{datetime.now():%Y-%m-%d_%H%M%S}_{Path(a.image).stem[:40]}.json'
         info = {'task_id': task, 'model': a.model, 'image': str(Path(a.image).resolve()), 'prompt': a.prompt,
-                'parameters': body['parameters']}
+                **({'negative_prompt': a.negative} if a.negative else {}),
+                **({'last_frame': str(Path(a.last_frame).resolve())} if a.last_frame else {}), 'parameters': body['parameters']}
     # The record is written before waiting, so an interrupted run can always be resumed with --task-id.
     dest.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')

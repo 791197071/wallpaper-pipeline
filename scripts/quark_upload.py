@@ -104,7 +104,10 @@ def wallpapers(collection):
     """Return (collection_id, [wallpaper files]) found directly in a collection folder."""
     package = live_package(collection)
     if package:
-        from live_set import archive_live_collection
+        from live_set import archive_live_collection, write_production_video
+        # 发布/补传只补齐缺失的本地生产视频；已有的不重做，免得覆盖手工处理过的版本（2026-11-15 去卡顿版）
+        if not (Path(collection)/'生产视频.mp4').exists():
+            write_production_video(collection)
         files = [archive_live_collection(collection)]
         if any(not p.exists() for p in files):
             raise ValueError('动态作品缺少实况包、原视频或静态壁纸')
